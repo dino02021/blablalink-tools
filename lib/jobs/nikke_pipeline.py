@@ -149,7 +149,11 @@ def _build_pipeline_message(
     return "\n".join(lines)
 
 
-def run_nikke_pipeline(scope: str = "single", account: str | None = None) -> JobResult:
+def run_nikke_pipeline(
+    scope: str = "single",
+    account: str | None = None,
+    target_member_id: str | None = None,
+) -> JobResult:
     scope_text = str(scope or "single").strip().lower() or "single"
     if scope_text not in {"single", "all"}:
         return JobResult(ok=False, message=f"Unsupported scope: {scope}")
@@ -174,7 +178,13 @@ def run_nikke_pipeline(scope: str = "single", account: str | None = None) -> Job
         return JobResult(ok=False, message=f"讀取共用健檢名單失敗: {exc}")
 
     for slug in accounts:
-        download_result = run_nikke_batch_download(account=slug, healthcheck_snapshot=snapshot)
+        download_kwargs = {
+            "account": slug,
+            "healthcheck_snapshot": snapshot,
+        }
+        if str(target_member_id or "").strip():
+            download_kwargs["target_member_id"] = str(target_member_id).strip()
+        download_result = run_nikke_batch_download(**download_kwargs)
 
         if not download_result.ok and not download_result.outputs.get("is_upload_ready"):
             if download_result.outputs.get("skip_reason"):

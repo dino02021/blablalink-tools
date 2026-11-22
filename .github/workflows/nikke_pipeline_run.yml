@@ -27,6 +27,10 @@ on:
         description: "Override account slug"
         required: false
         type: string
+      member_id:
+        description: "Optional BlaBla member ID; limits the upload to one member"
+        required: false
+        type: string
 
 jobs:
   nikke_batch_pipeline:
@@ -104,10 +108,13 @@ jobs:
         run: |
           ACCOUNT="${{ inputs.account }}"
           SCOPE="${{ inputs.scope }}"
+          MEMBER_ID="${{ inputs.member_id }}"
           if [ -z "$SCOPE" ]; then SCOPE="all"; fi
           if [ "$SCOPE" = "single" ] && [ -z "$ACCOUNT" ]; then ACCOUNT="$BLABLALINK_DEFAULT_ACCOUNT"; fi
           if [ "$SCOPE" = "single" ] && [ -z "$ACCOUNT" ]; then
             echo "Missing account" >&2
             exit 1
           fi
-          python -m lib.cli.run_job nikke-pipeline --scope "$SCOPE" --account "$ACCOUNT"
+          MEMBER_ARGS=()
+          if [ -n "$MEMBER_ID" ]; then MEMBER_ARGS+=(--member-id "$MEMBER_ID"); fi
+          python -m lib.cli.run_job nikke-pipeline --scope "$SCOPE" --account "$ACCOUNT" "${MEMBER_ARGS[@]}"

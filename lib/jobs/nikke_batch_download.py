@@ -73,6 +73,7 @@ async def _batch_download_with_ctx(
     checklist_items: List[Tuple[int, str]],
     function_id_targets: Dict[str, List[int | None]],
     healthcheck_snapshot: HealthcheckSnapshot,
+    target_member_id: str | None = None,
 ) -> Dict[str, Any]:
     guild_id, _fetched_open_id, nikke_area_id = await fetch_union_info(ctx)
     target_guild_id = str(guild_id or "").strip()
@@ -94,6 +95,22 @@ async def _batch_download_with_ctx(
     )
     if not guild_id:
         return {"guild_id": "", "files": [], "ok_count": 0, "total_count": 0}
+
+    target_id = str(target_member_id or "").strip()
+    if target_id:
+        members = [
+            member for member in members
+            if isinstance(member, dict)
+            and str(member.get("member_id", "") or "").strip() == target_id
+        ]
+        if not members:
+            return {
+                "guild_id": guild_id,
+                "files": [],
+                "ok_count": 0,
+                "total_count": 0,
+                "skip_reason": "指定成員不在此聯盟",
+            }
 
     created_files: List[str] = []
     failed_members: List[Dict[str, str]] = []
@@ -178,6 +195,7 @@ def run_nikke_batch_download(
     account: str | None = None,
     function_id_targets: Dict[str, List[int | None]] | None = None,
     healthcheck_snapshot: HealthcheckSnapshot | None = None,
+    target_member_id: str | None = None,
 ) -> JobResult:
     slug = resolve_account(account)
     if not slug:
@@ -200,6 +218,7 @@ def run_nikke_batch_download(
                     checklist_items=snapshot.checklist_items,
                     function_id_targets=snapshot.function_id_targets,
                     healthcheck_snapshot=snapshot,
+                    target_member_id=target_member_id,
                 ),
             )
         )
