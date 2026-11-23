@@ -6,6 +6,7 @@ from __future__ import annotations
 import datetime
 import json
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -14,6 +15,15 @@ try:
     from .log_redaction import redact_sensitive_data
 except ImportError:
     from log_redaction import redact_sensitive_data
+
+
+WEB_APP_NOTIFY_ATTEMPTS = 3
+WEB_APP_NOTIFY_TIMEOUT_SECONDS = 120
+WEB_APP_NOTIFY_RETRY_DELAY_SECONDS = 2
+
+
+class WebAppResponseError(RuntimeError):
+    """The Web App responded, but did not acknowledge the update."""
 
 
 def _log(message: str) -> None:
@@ -39,6 +49,60 @@ def _load_payload(payload_path: Path) -> tuple[str, dict]:
     return url, payload
 
 
+def _is_success_body(body: str) -> bool:
+    normalized = str(body or "").strip().lower()
+    return normalized == "ok" or normalized.startswith("ok ")
+
+
+def _is_retryable_http_status(status: int) -> bool:
+    return status in {408, 429} or status >= 500
+
+
+def _send_once(url: str, payload: dict) -> tuple[int, str]:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=WEB_APP_NOTIFY_TIMEOUT_SECONDS) as resp:
+        status = getattr(resp, "status", None) or resp.getcode()
+        body = resp.read().decode("utf-8", errors="replace")
+    return int(status), body
+
+
+def notify_web_app(url: str, payload: dict) -> tuple[int, str]:
+    target_url = str(url or "").strip()
+    if not target_url:
+        raise ValueError("missing web app url")
+
+    for attempt in range(1, WEB_APP_NOTIFY_ATTEMPTS + 1):
+        try:
+            status, body = _send_once(target_url, payload)
+            if status < 200 or status >= 300:
+                raise RuntimeError(f"unexpected HTTP status: {status}")
+            if not _is_success_body(body):
+                _log(f"response rejected attempt={attempt} status={status} body={body}")
+                raise WebAppResponseError(f"unexpected Web App response: {body}")
+            _log(f"success attempt={attempt} status={status} body={body}")
+            return status, body
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            _log(f"http_error attempt={attempt} status={exc.code} body={body}")
+            if not _is_retryable_http_status(exc.code):
+                raise
+        except WebAppResponseError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            _log(f"exception attempt={attempt}: {exc}")
+
+        if attempt < WEB_APP_NOTIFY_ATTEMPTS:
+            time.sleep(WEB_APP_NOTIFY_RETRY_DELAY_SECONDS * attempt)
+
+    raise RuntimeError(f"Web App notification failed after {WEB_APP_NOTIFY_ATTEMPTS} attempts")
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         _log("missing payload path")
@@ -54,24 +118,11 @@ def main() -> int:
         if not url:
             _log("missing web app url")
             return 1
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=data,
-            headers={"Content-Type": "application/json; charset=utf-8"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=600) as resp:
-            status = getattr(resp, "status", None) or resp.getcode()
-            body = resp.read().decode("utf-8", errors="replace")
-            _log(f"status={status} body={body}")
+
+        notify_web_app(url, payload)
         return 0
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        _log(f"http_error status={exc.code} body={body}")
-        return 1
     except Exception as exc:  # noqa: BLE001
-        _log(f"exception: {exc}")
+        _log(f"failure: {exc}")
         return 1
     finally:
         try:

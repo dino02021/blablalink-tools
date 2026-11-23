@@ -1,23 +1,20 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """妮姬資料上傳流程與共用試算表 helper。"""
 
 from __future__ import annotations
 
 import json
 import math
-import subprocess
-import sys
 import threading
-import uuid
-from pathlib import Path
 from typing import Any, Dict, List, Tuple, Optional
 
 import requests
 
 from ...jobs.nikke_upload import run_nikke_upload
-from ...constants import CHAR_DETAILS_DIR, CHAR_DETAILS_TYPE, WEB_APP_URL
+from ...constants import WEB_APP_URL
 from ...google_sheets.healthcheck import normalize_label
 from ...log import log_exc, log_msg
+from ...webapp_notify_worker import notify_web_app
 
 def open_upload_nikke_dialog(app) -> None:
     """由主畫面呼叫：直接整批上傳目前角色資料。"""
@@ -660,30 +657,19 @@ def _notify_web_app_batch(
     spreadsheet_id: str | None = None,
 ) -> None:
     target_spreadsheet_id = str(spreadsheet_id or "").strip()
-    if not WEB_APP_URL or not items or not target_spreadsheet_id:
+    if not items or not target_spreadsheet_id:
         return
+    if not WEB_APP_URL:
+        raise RuntimeError("Web App URL 未設定，無法更新紅標")
+    payload = {"spreadsheet_id": target_spreadsheet_id, "items": items, "kind": kind}
     try:
-        payload_dir = CHAR_DETAILS_DIR.parent / "WebAppNotify"
-        payload_dir.mkdir(parents=True, exist_ok=True)
-        payload_path = payload_dir / f"notify_{uuid.uuid4().hex}.json"
-        payload = {
-            "url": WEB_APP_URL,
-            "payload": {"spreadsheet_id": target_spreadsheet_id, "items": items},
-            "kind": kind,
-        }
-        payload_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-
-        worker_path = Path(__file__).resolve().parents[2] / "webapp_notify_worker.py"
-        creationflags = 0
-        for attr in ("CREATE_NO_WINDOW", "DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP"):
-            creationflags |= getattr(subprocess, attr, 0)
-        subprocess.Popen(
-            [sys.executable, str(worker_path), str(payload_path)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            close_fds=True,
-            creationflags=creationflags,
+        status, body = notify_web_app(WEB_APP_URL, payload)
+        range_count = sum(len(item.get("ranges", [])) for item in items if isinstance(item, dict))
+        response_summary = " ".join(str(body or "").split())[:300]
+        log_msg(
+            f"web app notification completed: status={status} kind={kind} "
+            f"sheets={len(items)} ranges={range_count} response={response_summary}"
         )
     except Exception as exc:  # noqa: BLE001
         log_exc(exc)
+        raise

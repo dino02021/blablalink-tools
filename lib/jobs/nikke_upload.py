@@ -18,7 +18,7 @@ from ..healthcheck_config import (
     validate_download_context,
     validate_training_headers,
 )
-from ..log import log_exc
+from ..log import log_exc, log_msg
 from ..utils import load_session, run_with_session_context
 from .common import JobResult, resolve_account, run_coro_sync
 
@@ -267,6 +267,8 @@ def run_nikke_upload(
         ok_count = total_count
         if notify_items:
             _notify_web_app_batch(notify_items, spreadsheet_id=target_sheet_id)
+        else:
+            log_msg("web app notification skipped: no changed training cells")
     except Exception as exc:  # noqa: BLE001
         log_exc(exc)
         return JobResult(
