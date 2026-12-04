@@ -50,7 +50,7 @@
       "name": "union_raid_pipeline_once",
       "enabled": true,
       "type": "interval",
-      "start_date": "2026-12-06",
+      "start_date": "2026-12-05",
       "time": "04:00",
       "interval_minutes": 3,
       "workflow": "union_raid_pipeline.yml",
