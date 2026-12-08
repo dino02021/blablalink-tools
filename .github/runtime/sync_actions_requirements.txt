@@ -1,0 +1,4 @@
+# Runtime pins for headless sync only; desktop and test dependencies stay in requirements.txt.
+playwright==1.65.3
+gspread==5.12.0
+google-auth==2.23.4
