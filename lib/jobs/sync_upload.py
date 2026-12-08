@@ -7,6 +7,9 @@ import base64
 import functools
 import json
 import os
+import subprocess
+import sys
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -16,11 +19,12 @@ from gspread.utils import absolute_range_name, rowcol_to_a1
 
 from ..api import fetch_guild_members
 from ..data_store import load_union_account_map
-from ..google_sheets.auth import get_gspread_client
-from ..log import log_exc
+from ..google_sheets.auth import get_gspread_client, reuse_gspread_client_for_operation
+from ..log import log_exc, log_msg
 from ..utils import load_session, run_with_session_context
 from .common import JobResult, resolve_account, run_coro_sync
 from .nikke_upload import resolve_character_sheet_target
+from .session_runtime import reuse_browser_for_operation, run_request_in_operation, run_with_operation_browser
 
 
 def _clean_union_account_map(raw: Any) -> List[Dict[str, str]]:
@@ -506,6 +510,36 @@ def _build_sync_message(
     return "\n".join(lines)
 
 
+@functools.lru_cache(maxsize=1)
+def _prepare_sync_browser_fallback() -> None:
+    # The hosted direct-request path skips browser files by design. Preserve
+    # the old browser path whenever transport or roster confidence is low.
+    subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=True)
+
+
+def _fetch_sync_roster(state: Dict[str, Any], slug: str):
+    fallback = lambda: run_coro_sync(functools.partial(run_with_session_context, state, fetch_guild_members))
+    if os.getenv("BLABLALINK_SYNC_DIRECT_REQUEST") != "1":
+        return run_with_operation_browser(state, fetch_guild_members, fallback=fallback)
+    expected = {
+        row["union_id"] for row in _load_union_account_map_from_env() if row["username"] == slug
+    }
+    if len(expected) == 1:
+        try:
+            union_id, members = run_request_in_operation(state, fetch_guild_members)
+            if str(union_id).strip() in expected and isinstance(members, list) and len(members) == 32:
+                normalized = _normalize_sync_members(members)
+                ids = {m["member_id"] for m in normalized}
+                if len(normalized) == len(ids) == 32 and "" not in ids:
+                    log_msg("sync roster transport=direct")
+                    return union_id, members
+        except Exception as exc:
+            log_exc(exc)
+    log_msg("sync roster transport=browser-fallback")
+    _prepare_sync_browser_fallback()
+    return run_with_operation_browser(state, fetch_guild_members, fallback=fallback)
+
+
 def _run_sync_upload_single(account: str | None = None, worksheet_name: str = "成員名稱") -> JobResult:
     slug = resolve_account(account)
     if not slug:
@@ -516,7 +550,9 @@ def _run_sync_upload_single(account: str | None = None, worksheet_name: str = "�
         return JobResult(ok=False, message="找不到對應的 Session")
 
     try:
-        guild_id, members = run_coro_sync(functools.partial(run_with_session_context, state, fetch_guild_members))
+        game_started = time.perf_counter()
+        guild_id, members = _fetch_sync_roster(state, slug)
+        log_msg(f"sync stage=game_read seconds={time.perf_counter()-game_started:.3f}")
     except Exception as exc:  # noqa: BLE001
         log_exc(exc)
         return JobResult(ok=False, message=_exception_message(exc))
@@ -537,6 +573,7 @@ def _run_sync_upload_single(account: str | None = None, worksheet_name: str = "�
         return JobResult(ok=True, message=f"試算表找不到: {str(exc)}")
 
     try:
+        sheets_started = time.perf_counter()
         client = get_gspread_client()
         character_titles = [
             "角色練度_電擊", "角色練度_水冷", "角色練度_燃燒",
@@ -553,6 +590,7 @@ def _run_sync_upload_single(account: str | None = None, worksheet_name: str = "�
             character_sheets=character_sheets,
             cells_by_sheet=cells_by_sheet,
         )
+        log_msg(f"sync stage=sheet_sync seconds={time.perf_counter()-sheets_started:.3f}")
         updated_count = int(stats["updated_count"])
         matched_count = int(stats["matched_count"])
         appended_count = int(stats["appended_count"])
@@ -611,6 +649,11 @@ def run_sync_upload(
             return JobResult(ok=False, message=result.message, stats=result.stats, outputs=result.outputs)
         return result
 
+    with reuse_browser_for_operation(), reuse_gspread_client_for_operation():
+        return _run_all_sync_accounts(accounts, worksheet_name, scope_text)
+
+
+def _run_all_sync_accounts(accounts: List[str], worksheet_name: str, scope_text: str) -> JobResult:
     failures: List[Dict[str, Any]] = []
     skipped: List[Dict[str, Any]] = []
     union_summaries: List[Dict[str, Any]] = []
