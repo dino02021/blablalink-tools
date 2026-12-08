@@ -40,13 +40,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
+      - name: Restore Playwright Chromium
+        uses: actions/cache@v4
+        id: chromium
+        with:
+          path: ~/.cache/ms-playwright
+          key: blablalink-sync-playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements.txt') }}
       - name: Install runtime
         run: |
-          sudo apt-get update
-          sudo apt-get install -y python3-tk
-          python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
-          python -m playwright install chromium
+          if [ "${{ steps.chromium.outputs.cache-hit }}" != "true" ]; then
+            python -m playwright install chromium
+          fi
       - name: Prepare runtime directories
         shell: bash
         run: |
