@@ -169,5 +169,6 @@ jobs:
           RAID_MONTH: ${{ inputs.month }}
           BLABLALINK_RAID_TIMINGS: "1"
           BLABLALINK_RAID_PARALLEL_DOWNLOADS: ${{ vars.BLABLALINK_RAID_SERIAL_ONLY != 'true' && '1' || '0' }}
+          BLABLALINK_RAID_PREFETCH_ROSTER: ${{ vars.BLABLALINK_RAID_ROSTER_PREFETCH_DISABLED != 'true' && '1' || '0' }}
         run: |
           python -m lib.cli.run_job union-raid-pipeline --mode full --scope "$RAID_SCOPE" --account "$RAID_ACCOUNT" --month "$RAID_MONTH"
