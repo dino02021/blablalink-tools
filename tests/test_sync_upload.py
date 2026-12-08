@@ -12,6 +12,23 @@ from lib.jobs.common import JobResult
 SHEET_IDS = count()
 
 
+class Formula(str):
+    pass
+
+
+def _cell_data(value):
+    if value == "":
+        return {}
+    kind = "stringValue"
+    if isinstance(value, Formula):
+        kind = "formulaValue"
+    elif isinstance(value, bool):
+        kind = "boolValue"
+    elif isinstance(value, (int, float)):
+        kind = "numberValue"
+    return {"userEnteredValue": {kind: value}, "formattedValue": str(value)}
+
+
 class FakeSpreadsheet:
     def __init__(self, sheets):
         self.sheets = sheets
@@ -27,62 +44,52 @@ class FakeSpreadsheet:
     def worksheet(self, title):
         return next(sheet for sheet in self.sheets if sheet.title == title)
 
+    def fetch_sheet_metadata(self, params):
+        sheets = []
+        for sheet_range in params["ranges"]:
+            sheet = self.worksheet(sheet_range[1:-1].replace("''", "'"))
+            data = []
+            for row_index, row in enumerate(sheet.get_all_values()):
+                values = [
+                    {**_cell_data(value), **deepcopy(sheet.inline_metadata.get((row_index, column), {}))}
+                    for column, value in enumerate(row)
+                ]
+                while values and not values[-1]:
+                    values.pop()
+                data.append({"values": values} if values else {})
+            while data and not data[-1]:
+                data.pop()
+            sheets.append({"properties": {"sheetId": sheet.id}, "data": [{"rowData": data}]})
+        return {"sheets": sheets}
+
     def batch_update(self, body):
         self.batch_requests.append(deepcopy(body))
         staged = {sheet.id: deepcopy(sheet._values) for sheet in self.sheets}
-        metadata = {sheet.id: deepcopy(sheet.row_metadata) for sheet in self.sheets}
+        inline_metadata = {sheet.id: deepcopy(sheet.inline_metadata) for sheet in self.sheets}
         for request in body["requests"]:
-            kind, operation = next(iter(request.items()))
-            target = operation.get("source", operation.get("range", operation.get("start", operation)))
+            assert set(request) == {"updateCells"}
+            operation = request["updateCells"]
+            assert operation["fields"] == "userEnteredValue"
+            target = operation["start"]
             sheet_id = target["sheetId"]
             if sheet_id == self.rejected_sheet_id:
                 raise RuntimeError("training sheet rejected update")
             rows = staged[sheet_id]
-            tags = metadata[sheet_id]
             sheet = next(sheet for sheet in self.sheets if sheet.id == sheet_id)
-            if kind == "appendDimension":
-                assert operation["dimension"] == "ROWS"
-                rows.extend([[""] * sheet.col_count for _ in range(operation["length"])])
-                tags.extend({} for _ in range(operation["length"]))
-            elif kind == "insertDimension":
-                start, end = target["startIndex"], target["endIndex"]
-                assert 0 <= start < end <= len(rows)
-                rows[start:start] = [[""] * sheet.col_count for _ in range(end - start)]
-                tags[start:start] = [{} for _ in range(end - start)]
-            elif kind == "moveDimension":
-                start, end = target["startIndex"], target["endIndex"]
-                destination = operation["destinationIndex"]
-                assert 0 <= start < end <= len(rows)
-                moved_rows, moved_tags = rows[start:end], tags[start:end]
-                del rows[start:end]
-                del tags[start:end]
-                if destination >= end:
-                    destination -= end - start
-                rows[destination:destination] = moved_rows
-                tags[destination:destination] = moved_tags
-            elif kind == "repeatCell":
-                assert operation["fields"] == "userEnteredValue,note"
-                assert target["endRowIndex"] <= len(rows)
-                for index in range(target["startRowIndex"], target["endRowIndex"]):
-                    rows[index] = [""] * sheet.col_count
-                    tags[index].pop("note", None)
-            elif kind == "updateCells":
-                assert operation["fields"] == "userEnteredValue"
-                for offset, row_data in enumerate(operation["rows"]):
-                    row_index = target["rowIndex"] + offset
-                    assert row_index < len(rows)
-                    for column, cell in enumerate(row_data["values"], start=target["columnIndex"]):
-                        assert column < sheet.col_count
-                        value = next(iter(cell["userEnteredValue"].values()))
-                        rows[row_index][column] = value
-            else:
-                raise AssertionError(f"unexpected request {kind}")
+            for offset, row_data in enumerate(operation["rows"]):
+                row_index = target["rowIndex"] + offset
+                assert 0 <= row_index < len(rows)
+                for column, cell in enumerate(row_data["values"], start=target["columnIndex"]):
+                    assert 0 <= column < sheet.col_count
+                    assert not set(cell) - {"userEnteredValue"}
+                    entered = cell.get("userEnteredValue", {})
+                    value = next(iter(entered.values()), "")
+                    rows[row_index][column] = Formula(value) if "formulaValue" in entered else value
+                    inline_metadata[sheet_id].pop((row_index, column), None)
             self.request_states.append((deepcopy(request), deepcopy(staged)))
         for sheet in self.sheets:
-            sheet.added_rows += len(staged[sheet.id]) - sheet.row_count
             sheet._values = staged[sheet.id]
-            sheet.row_metadata = metadata[sheet.id]
-            sheet.row_count = len(sheet._values)
+            sheet.inline_metadata = inline_metadata[sheet.id]
 
 
 class FakeWorksheet:
@@ -92,8 +99,7 @@ class FakeWorksheet:
         self._values = [list(row) + [""] * (self.col_count - len(row)) for row in values]
         self.row_count = len(self._values)
         self.row_metadata = [{} for _ in self._values]
-        self.batch_updates = []
-        self.added_rows = 0
+        self.inline_metadata = {}
         self.title = title
         FakeSpreadsheet([self])
 
@@ -154,7 +160,7 @@ def test_sync_member_levels_removes_unmatched_rows_and_appends_at_bottom():
     )
     assert stats["matched_count"] == 2
     assert stats["appended_count"] == 1
-    assert ws.added_rows == 0
+    assert ws.row_count == 4
     assert ws._values[1:] == [
         ["Alice Renamed", 301, "id-a", "alice-d", "alice-e"],
         ["Bob", 303, "id-b", "bob-d", "bob-e"],
@@ -173,7 +179,7 @@ def test_sync_member_levels_rejects_upload_when_existing_rows_are_insufficient()
                 {"nickname": "New Bob", "member_id": "id-new-b", "synchro_level": 302},
             ],
         )
-    assert ws.added_rows == 0
+    assert ws.row_count == 2
     assert ws._values == before
     assert ws.spreadsheet.batch_requests == []
 
@@ -256,6 +262,7 @@ def test_sync_member_levels_reads_all_sheets_before_changing_members():
             raise RuntimeError("cannot read training sheet")
 
     training_ws = UnavailableWorksheet([["角色"], ["欄位"], ["Old"]], title="角色練度_電擊")
+    workbook = FakeSpreadsheet([member_ws, training_ws])
     with pytest.raises(RuntimeError, match="cannot read training sheet"):
         sync_upload._sync_member_levels_to_worksheet(
             member_ws,
@@ -263,8 +270,8 @@ def test_sync_member_levels_reads_all_sheets_before_changing_members():
             character_sheets=[training_ws],
         )
 
-    assert member_ws.batch_updates == []
-    assert member_ws.added_rows == 0
+    assert workbook.batch_requests == []
+    assert member_ws.row_count == 2
 
 
 @pytest.mark.parametrize("nickname,level", [("Bob", None), ("Bob", "unavailable"), (None, 401)])
@@ -287,7 +294,7 @@ def test_sync_member_levels_does_not_remove_member_with_unavailable_level(nickna
             ],
         )
 
-    assert member_ws.batch_updates == []
+    assert member_ws.spreadsheet.batch_requests == []
 
 
 def _make_complete_workbook():
@@ -302,20 +309,22 @@ def _make_complete_workbook():
         headers = [["成員", "角色", "資料", "公式"], ["", "等級", "裝備", "總分"]]
         if element == "變化":
             headers.append(["", "變化", "前值", "目前"])
-        rows = [[name, 0.125, f"{element}-{name}", "=1+2"] for name in names]
+        rows = [[name, 0.125, f"{element}-{name}", Formula("=1+2")] for name in names]
         if element == "水冷":
             rows = [rows[2], rows[3], rows[0], rows[1], rows[4]]
         sheet = FakeWorksheet(headers + rows, title=f"角色練度_{element}")
-        for index, row in enumerate(sheet._values[len(headers):], start=len(headers)):
-            sheet.row_metadata[index] = {"style": f"style-{row[0]}", "note": f"note-{row[0]}"}
         training_sheets.append(sheet)
     workbook = FakeSpreadsheet([member_ws] + training_sheets)
+    for sheet in workbook.sheets:
+        for index in range(sheet.row_count):
+            sheet.row_metadata[index] = {"style": f"style-{index}", "height": 20 + index, "note": f"note-{index}"}
     return workbook, member_ws, training_sheets
 
 
 def test_sync_member_levels_cleans_all_seven_sheets_before_adding_new_members():
     workbook, member_ws, training_sheets = _make_complete_workbook()
     original_headers = {sheet.id: deepcopy(sheet._values[:3 if sheet.title.endswith("變化") else 2]) for sheet in training_sheets}
+    original_metadata = {sheet.id: deepcopy(sheet.row_metadata) for sheet in workbook.sheets}
     members = [
         {"nickname": "New One", "member_id": "id-new-one", "synchro_level": 401},
         {"nickname": "Bob Renamed", "member_id": "id-Bob", "synchro_level": 402},
@@ -343,10 +352,8 @@ def test_sync_member_levels_cleans_all_seven_sheets_before_adding_new_members():
             ["New Two", "", "", ""],
         ]
         assert all(not any(row) for row in sheet._values[start + 4:])
-        assert sheet.row_metadata[start] == {"style": "style-Alice", "note": "note-Alice"}
-        assert sheet.row_metadata[start + 1] == {"style": "style-Bob", "note": "note-Bob"}
-        assert "note" not in sheet.row_metadata[start + 2]
-        assert "note" not in sheet.row_metadata[start + 3]
+        assert isinstance(sheet._values[start + 1][3], Formula)
+    assert {sheet.id: sheet.row_metadata for sheet in workbook.sheets} == original_metadata
     assert all(not any(row) for row in member_ws._values[5:])
     assert len(workbook.batch_requests) == 1
     for request, state in workbook.request_states:
@@ -372,6 +379,7 @@ def test_sync_member_levels_shrink_and_retry_preserve_existing_data():
     assert member_ws._values[1][0] == "Alice"
     assert member_ws._values[2][0] == "Bob"
     assert all(not any(row) for row in member_ws._values[3:])
+    assert len(workbook.batch_requests) == 1
 
 
 def test_sync_member_levels_rejected_batch_leaves_all_sheets_unchanged_then_retries():
@@ -397,7 +405,8 @@ def test_sync_member_levels_missing_training_row_does_not_borrow_another_member_
     member_ws = FakeWorksheet(
         [["名稱", "同步", "ID"], ["Alice", 300, "alice-id"], ["Bob", 301, "bob-id"]]
     )
-    sheet = FakeWorksheet([["成員", "角色"], ["", "欄位"], ["Bob", "bob-data"], ["", ""]], title="角色練度_電擊")
+    bob_data = ["Bob", 0, False, 0.125, "+5", "=literal", Formula("=1+2")]
+    sheet = FakeWorksheet([["成員", "角色"], ["", "欄位"], bob_data, []], title="角色練度_電擊")
     FakeSpreadsheet([member_ws, sheet])
     sync_upload._sync_member_levels_to_worksheet(
         member_ws,
@@ -407,8 +416,35 @@ def test_sync_member_levels_missing_training_row_does_not_borrow_another_member_
         ],
         [sheet],
     )
-    assert sheet._values[2] == ["Alice", "", ""]
-    assert sheet._values[3] == ["Bob", "bob-data", ""]
+    assert sheet._values[2] == ["Alice", "", "", "", "", "", ""]
+    assert sheet._values[3] == bob_data
+    assert [type(value) for value in sheet._values[3]] == [type(value) for value in bob_data]
+
+
+def test_sync_member_levels_keeps_inline_format_at_its_original_cell():
+    member_ws = FakeWorksheet([["名稱", "同步", "ID"], ["Old", 300, "old-id"], ["Bob", 301, "bob-id"]])
+    sheet = FakeWorksheet(
+        [["成員", "角色"], ["", "欄位"], ["Old", "shared text", 1], ["Bob", "shared text", 2]],
+        title="角色練度_電擊",
+    )
+    sheet.inline_metadata[(2, 1)] = {"textFormatRuns": [{"startIndex": 0, "format": {"bold": True}}]}
+    original_format = deepcopy(sheet.inline_metadata)
+    workbook = FakeSpreadsheet([member_ws, sheet])
+
+    sync_upload._sync_member_levels_to_worksheet(
+        member_ws, [{"nickname": "Bob", "member_id": "bob-id", "synchro_level": 401}], [sheet]
+    )
+
+    assert sheet._values[2:] == [["Bob", "shared text", 2], ["", "", ""]]
+    assert sheet.inline_metadata == original_format
+    before = {ws.id: deepcopy(ws._values) for ws in workbook.sheets}
+    with pytest.raises(ValueError, match="B3 含有局部文字格式"):
+        sync_upload._sync_member_levels_to_worksheet(
+            member_ws, [{"nickname": "New", "member_id": "new-id", "synchro_level": 402}], [sheet]
+        )
+    assert len(workbook.batch_requests) == 1
+    assert {ws.id: ws._values for ws in workbook.sheets} == before
+    assert sheet.inline_metadata == original_format
 
 
 def test_sync_member_levels_same_name_with_changed_id_keeps_existing_data():
@@ -734,3 +770,46 @@ def test_run_sync_upload_all_outputs_union_summary_and_failures(monkeypatch):
         ],
         "skipped": [{"account": "skip", "message": "找不到聯盟資訊"}],
     }
+
+
+
+def test_prepare_sync_sheets_uses_one_snapshot_with_grid_and_preserves_write_handle():
+    from gspread import Client
+    from gspread.utils import absolute_range_name
+
+    from gspread import Spreadsheet
+
+    reads = []
+    writes = []
+
+    def read_snapshot(self, params=None):
+        # The constructor's metadata hook must perform no HTTP request.
+        assert self.id == "sheet-id"
+        reads.append(params)
+        assert params["ranges"] == [absolute_range_name("Members' Name"), absolute_range_name("Training")]
+        assert "gridProperties" in params["fields"] and "chipRuns" in params["fields"]
+        return {
+                "properties": {"title": "Workbook"},
+                "sheets": [
+                    {"properties": {"title": "Training", "sheetId": 9, "gridProperties": {"rowCount": 80, "columnCount": 10}}},
+                    {
+                        "properties": {"title": "Members' Name", "sheetId": 2, "gridProperties": {"rowCount": 34, "columnCount": 3}},
+                        "data": [{"rowData": [{"values": [{"formattedValue": "Header"}]}, {}]}],
+                    },
+                ],
+            }
+
+    def write(self, body):
+        writes.append((self.id, body))
+
+    from unittest.mock import patch
+    client = object.__new__(Client)
+    with patch.object(Spreadsheet, "fetch_sheet_metadata", read_snapshot), patch.object(Spreadsheet, "batch_update", write):
+        members, tabs, cells = sync_upload._prepare_sync_sheets(client, "sheet-id", "Members' Name", ["Training"])
+        members.spreadsheet.batch_update({"requests": []})
+
+    assert members.row_count == 34
+    assert tabs["Training"].row_count == 80
+    assert cells == {2: [[{"formattedValue": "Header"}], []], 9: []}
+    assert len(reads) == 1
+    assert writes == [("sheet-id", {"requests": []})]

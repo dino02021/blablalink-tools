@@ -8,6 +8,7 @@ import threading
 from typing import TYPE_CHECKING
 
 from ..data_store import load_union_account_map
+from ..google_sheets.auth import reuse_gspread_client_for_operation
 from ..healthcheck_config import load_healthcheck_snapshot
 from ..jobs.nikke_batch_download import run_nikke_batch_download
 from ..jobs.nikke_upload import run_nikke_upload, resolve_character_sheet_target
@@ -33,10 +34,11 @@ def start_nikke_update(app: gui_main.App, mode: str) -> None:
 def _update_worker(app, mode: str) -> None:
     """背景執行緒：下載 + 上傳妮姬資料。"""
     try:
-        if mode == "single":
-            _process_single_account(app)
-        elif mode == "all":
-            _process_all_accounts(app)
+        with reuse_gspread_client_for_operation():
+            if mode == "single":
+                _process_single_account(app)
+            elif mode == "all":
+                _process_all_accounts(app)
     except Exception as exc:
         log_exc(exc)
         app.root.after(0, functools.partial(_finish_update, app, False, str(exc)))

@@ -7,7 +7,12 @@ import base64
 import functools
 import json
 import os
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
+
+from gspread import Client, Spreadsheet
+from gspread.exceptions import APIError
+from gspread.utils import absolute_range_name, rowcol_to_a1
 
 from ..api import fetch_guild_members
 from ..data_store import load_union_account_map
@@ -134,58 +139,161 @@ def _character_sheet_start_row(ws: Any) -> int:
     return 4 if str(getattr(ws, "title", "")).strip() == "角色練度_變化" else 3
 
 
+_SYNC_CELL_FIELDS = "data(rowData(values(userEnteredValue,formattedValue,textFormatRuns,chipRuns)))"
+
+
+def _sync_read_params(titles: List[str], *, with_metadata: bool) -> Dict[str, Any]:
+    sheet_fields = "sheetId,title,index,sheetType,gridProperties" if with_metadata else "sheetId"
+    fields = f"sheets(properties({sheet_fields}),{_SYNC_CELL_FIELDS})"
+    return {"ranges": [absolute_range_name(title) for title in titles], "fields": fields}
+
+
+def _read_cells_from_snapshot(snapshot: Dict[str, Any]) -> Dict[int, List[List[Dict[str, Any]]]]:
+    rows_by_sheet = {}
+    for sheet in snapshot["sheets"]:
+        (grid,) = sheet.get("data") or [{}]
+        rows_by_sheet[sheet["properties"]["sheetId"]] = [row.get("values", []) for row in grid.get("rowData", [])]
+    return rows_by_sheet
+
+
+def _read_member_cells(spreadsheet: Any, sheets: List[Any]) -> Dict[int, List[List[Dict[str, Any]]]]:
+    snapshot = spreadsheet.fetch_sheet_metadata(
+        params=_sync_read_params([sheet.title for sheet in sheets], with_metadata=False)
+    )
+    return _read_cells_from_snapshot(snapshot)
+
+
+class _SnapshotSpreadsheet(Spreadsheet):
+    """Construct the write handle without repeating the metadata GET."""
+
+    def __init__(self, client: Any, key: str, properties: Dict[str, Any]) -> None:
+        self._initial_properties = properties
+        super().__init__(client, {"id": key})
+
+    def fetch_sheet_metadata(self, params: Any = None) -> Dict[str, Any]:
+        if params is None and self._initial_properties is not None:
+            properties = self._initial_properties
+            self._initial_properties = None
+            return {"properties": properties}
+        return super().fetch_sheet_metadata(params)
+
+
+@dataclass(frozen=True)
+class _SyncSheet:
+    spreadsheet: Spreadsheet
+    title: str
+    id: int
+    row_count: int
+
+
+def _prepare_sync_sheets(
+    client: Any, sheet_id: str, worksheet_name: str, character_titles: List[str]
+) -> Tuple[Any, Dict[str, Any], Optional[Dict[int, List[List[Dict[str, Any]]]]]]:
+    titles = [worksheet_name, *character_titles]
+    if isinstance(client, Client):
+        # gspread 5 delegates request() through Client; 6 has an HTTPClient.
+        transport = getattr(client, "http_client", client)
+        spreadsheet = _SnapshotSpreadsheet(transport, sheet_id, {})
+        try:
+            snapshot = spreadsheet.fetch_sheet_metadata(params=_sync_read_params(titles, with_metadata=True))
+        except APIError as exc:
+            # An invalid range (including a missing required tab) takes the existing
+            # metadata/validation path so its diagnostics and no-write behavior stay intact.
+            if exc.response.status_code not in (400, 404, 403):
+                raise
+        else:
+            sheets = {row["properties"]["title"]: row["properties"] for row in snapshot["sheets"]}
+            if all(title in sheets and "gridProperties" in sheets[title] for title in titles):
+                worksheets = {
+                    title: _SyncSheet(spreadsheet, title, sheets[title]["sheetId"], sheets[title]["gridProperties"]["rowCount"])
+                    for title in titles
+                }
+                return worksheets[worksheet_name], worksheets, _read_cells_from_snapshot(snapshot)
+
+    spreadsheet = client.open_by_key(sheet_id)
+    ws = spreadsheet.worksheet(worksheet_name)
+    return ws, {candidate.title: candidate for candidate in spreadsheet.worksheets()}, None
+
+
+def _displayed_rows(rows: List[List[Dict[str, Any]]]) -> List[List[str]]:
+    return [[cell.get("formattedValue", "") for cell in row] for row in rows]
+
+
+def _row_value_update(sheet: Any, row: int, start: int, values: List[Dict[str, Any]]) -> Dict[str, Any]:
+    return {
+        "updateCells": {
+            "start": {"sheetId": sheet.id, "rowIndex": row - 1, "columnIndex": start},
+            "rows": [{"values": [{"userEnteredValue": value} if value else {} for value in values]}],
+            "fields": "userEnteredValue",
+        }
+    }
+
+
+def _plan_row_value_changes(
+    sheet: Any, row: int, current: List[Dict[str, Any]], desired: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    original = [cell.get("userEnteredValue", {}) for cell in current]
+    width = max(len(original), len(desired))
+    original += [{}] * (width - len(original))
+    desired = desired + [{}] * (width - len(desired))
+    changed_columns = [column for column in range(width) if original[column] != desired[column]]
+    if not changed_columns:
+        return []
+
+    start, end = changed_columns[0], changed_columns[-1] + 1
+    requests = []
+    for column in range(start, min(end, len(current))):
+        cell = current[column]
+        if not (cell.get("textFormatRuns") or cell.get("chipRuns")):
+            continue
+        # Sheets erases inline formatting and chips when it writes a value.
+        if original[column] != desired[column]:
+            address = rowcol_to_a1(row, column + 1)
+            raise ValueError(f"{sheet.title} {address} 含有局部文字格式或智慧方塊，無法在保留格式下改寫")
+        if original[start:column] != desired[start:column]:
+            requests.append(_row_value_update(sheet, row, start, desired[start:column]))
+        start = column + 1
+
+    if original[start:end] != desired[start:end]:
+        requests.append(_row_value_update(sheet, row, start, desired[start:end]))
+    return requests
+
+
 def _plan_member_row_compaction(
     sheet: Any,
+    rows: List[List[Dict[str, Any]]],
     start_row: int,
     source_last_row: int,
     source_rows: List[int],
-    final_count: int,
-) -> List[Dict[str, Any]]:
-    """Compact complete member rows inside the existing grid only."""
-    if start_row + final_count - 1 > sheet.row_count:
+    member_fields: List[Dict[int, Dict[str, Any]]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Plan value changes from the original cells, leaving row formatting in place."""
+    final_last_row = start_row + len(member_fields) - 1
+    if final_last_row > sheet.row_count:
         raise ValueError(f"{sheet.title or '成員名單'} 現有資料列不足，停止同步；不會自動新增列")
     source_last_row = min(source_last_row, sheet.row_count)
     if any(row < start_row or row > source_last_row for row in source_rows):
         raise ValueError("角色練度來源列無法對應，停止同步以保留原資料")
 
     requests: List[Dict[str, Any]] = []
-    row_order = list(range(start_row, source_last_row + 1))
-    for offset, source_row in enumerate(source_rows):
-        source_offset = row_order.index(source_row)
-        if source_offset == offset:
-            continue
-        requests.append(
-            {
-                "moveDimension": {
-                    "source": {
-                        "sheetId": sheet.id,
-                        "dimension": "ROWS",
-                        "startIndex": start_row - 1 + source_offset,
-                        "endIndex": start_row + source_offset,
-                    },
-                    "destinationIndex": start_row - 1 + offset,
-                }
-            }
-        )
-        row_order.insert(offset, row_order.pop(source_offset))
+    additions: List[Dict[str, Any]] = []
+    for offset, row in enumerate(range(start_row, max(source_last_row, final_last_row) + 1)):
+        current = rows[row - 1] if row <= len(rows) else []
+        retained = offset < len(source_rows)
+        desired = []
+        if retained and source_rows[offset] <= len(rows):
+            desired = [cell.get("userEnteredValue", {}) for cell in rows[source_rows[offset] - 1]]
+        if row <= final_last_row:
+            for column, value in member_fields[offset].items():
+                desired.extend({} for _ in range(column + 1 - len(desired)))
+                desired[column] = value
 
-    clear_start_row = start_row + len(source_rows)
-    clear_last_row = max(source_last_row, start_row + final_count - 1)
-    if clear_start_row <= clear_last_row:
-        requests.append(
-            {
-                "repeatCell": {
-                    "range": {
-                        "sheetId": sheet.id,
-                        "startRowIndex": clear_start_row - 1,
-                        "endRowIndex": clear_last_row,
-                    },
-                    "cell": {},
-                    "fields": "userEnteredValue,note",
-                }
-            }
-        )
-    return requests
+        if not retained and row <= final_last_row:
+            requests.extend(_plan_row_value_changes(sheet, row, current, []))
+            additions.extend(_plan_row_value_changes(sheet, row, [], desired))
+        else:
+            requests.extend(_plan_row_value_changes(sheet, row, current, desired))
+    return requests, additions
 
 
 def _is_training_row_empty(raw_values: List[List[Any]], row: int) -> bool:
@@ -262,24 +370,12 @@ def _character_source_rows(
     return [row for row in source_rows if row is not None]
 
 
-def _member_value_update(sheet: Any, row: int, column: int, values: List[Any]) -> Dict[str, Any]:
-    cells = []
-    for value in values:
-        value_type = "numberValue" if isinstance(value, int) else "stringValue"
-        cells.append({"userEnteredValue": {value_type: value}})
-    return {
-        "updateCells": {
-            "start": {"sheetId": sheet.id, "rowIndex": row - 1, "columnIndex": column - 1},
-            "rows": [{"values": cells}],
-            "fields": "userEnteredValue",
-        }
-    }
-
-
 def _sync_member_levels_to_worksheet(
     ws: Any,
     members: List[Dict[str, Any]],
     character_sheets: Optional[List[Any]] = None,
+    *,
+    cells_by_sheet: Optional[Dict[int, List[List[Dict[str, Any]]]]] = None,
 ) -> Dict[str, int]:
     sync_members = _normalize_sync_members(members)
     total_count = len(sync_members)
@@ -291,9 +387,12 @@ def _sync_member_levels_to_worksheet(
     if len(member_ids) != len(set(member_ids)):
         raise ValueError("成員名單包含重複 Blabla ID，停止同步")
 
-    # Every source must be readable before any membership or grid changes.
-    member_values = ws.get_all_values()
-    character_values = [(sheet, sheet.get_all_values()) for sheet in (character_sheets or [])]
+    # Read all sources together so overlapping moves always use the original values.
+    character_sheets = character_sheets or []
+    if cells_by_sheet is None:
+        cells_by_sheet = _read_member_cells(ws.spreadsheet, [ws, *character_sheets])
+    member_cells = cells_by_sheet[ws.id]
+    member_values = _displayed_rows(member_cells)
     a_values = [row[0] if row else "" for row in member_values]
     c_values = [row[2] if len(row) > 2 else "" for row in member_values]
     data_last_row = _last_data_row(a_values, c_values)
@@ -324,37 +423,31 @@ def _sync_member_levels_to_worksheet(
     ]
     member_entries.extend((None, member) for member in unmatched_members)
     source_rows = [row for row, _member in member_entries if row is not None]
-    requests = _plan_member_row_compaction(ws, 2, data_last_row, source_rows, total_count)
-    retained_updates: List[Dict[str, Any]] = []
-    new_updates: List[Dict[str, Any]] = []
-    for offset, (source_row, member) in enumerate(member_entries):
-        if source_row is not None and not member["member_id"]:
-            retained_updates.append(_member_value_update(ws, offset + 2, 2, [member["synchro_level"]]))
-            continue
-        update = _member_value_update(
-            ws, offset + 2, 1, [member["nickname"], member["synchro_level"], member["member_id"]]
-        )
-        if source_row is None:
-            new_updates.append(update)
-        else:
-            retained_updates.append(update)
+    roster_fields = []
+    for source_row, member in member_entries:
+        fields = {1: {"numberValue": member["synchro_level"]}}
+        if source_row is None or member["member_id"]:
+            fields[0] = {"stringValue": member["nickname"]}
+            fields[2] = {"stringValue": member["member_id"]}
+        roster_fields.append(fields)
+    requests, additions = _plan_member_row_compaction(ws, member_cells, 2, data_last_row, source_rows, roster_fields)
 
-    for sheet, raw_values in character_values:
+    training_fields = [{0: {"stringValue": member["nickname"]}} for _, member in member_entries]
+    for sheet in character_sheets:
+        sheet_cells = cells_by_sheet[sheet.id]
+        raw_values = _displayed_rows(sheet_cells)
         start_row = _character_sheet_start_row(sheet)
         source_last_row = max(start_row + data_last_row - 2, len(raw_values))
         character_rows = _character_source_rows(raw_values, member_entries, a_values, start_row, sheet.row_count)
         source_last_row = max(source_last_row, max(character_rows, default=start_row - 1))
-        requests.extend(_plan_member_row_compaction(sheet, start_row, source_last_row, character_rows, total_count))
-        for offset, (source_row, member) in enumerate(member_entries):
-            update = _member_value_update(sheet, start_row + offset, 1, [member["nickname"]])
-            if source_row is None:
-                new_updates.append(update)
-            else:
-                retained_updates.append(update)
+        changes, new_members = _plan_member_row_compaction(
+            sheet, sheet_cells, start_row, source_last_row, character_rows, training_fields
+        )
+        requests.extend(changes)
+        additions.extend(new_members)
 
-    # One atomic request prevents a failed sheet from leaving the others shifted.
-    # New-member writes run only after every sheet's departed rows are cleared.
-    ws.spreadsheet.batch_update({"requests": requests + retained_updates + new_updates})
+    if requests or additions:
+        ws.spreadsheet.batch_update({"requests": requests + additions})
     matched_count = len(matched_members_by_row)
     appended_count = len(unmatched_members)
     return {
@@ -445,13 +538,11 @@ def _run_sync_upload_single(account: str | None = None, worksheet_name: str = "�
 
     try:
         client = get_gspread_client()
-        sheet = client.open_by_key(sheet_id)
-        ws = sheet.worksheet(worksheet_name)
         character_titles = [
             "角色練度_電擊", "角色練度_水冷", "角色練度_燃燒",
             "角色練度_風壓", "角色練度_鐵甲", "角色練度_變化",
         ]
-        sheets_by_title = {candidate.title: candidate for candidate in sheet.worksheets()}
+        ws, sheets_by_title, cells_by_sheet = _prepare_sync_sheets(client, sheet_id, worksheet_name, character_titles)
         missing_titles = [title for title in character_titles if title not in sheets_by_title]
         if missing_titles:
             raise ValueError(f"缺少角色練度工作表，停止同步：{'、'.join(missing_titles)}")
@@ -460,6 +551,7 @@ def _run_sync_upload_single(account: str | None = None, worksheet_name: str = "�
             ws,
             members,
             character_sheets=character_sheets,
+            cells_by_sheet=cells_by_sheet,
         )
         updated_count = int(stats["updated_count"])
         matched_count = int(stats["matched_count"])

@@ -16,6 +16,7 @@ from ..data_store import load_sheets
 from ..log import log_exc
 from ..utils import load_session, run_with_session_context
 from .common import JobResult, resolve_account, run_coro_sync
+from .union_raid_session import run_raid_request
 
 
 def _should_fail_on_webapp_error() -> bool:
@@ -196,8 +197,10 @@ def run_union_raid_upload(
         return JobResult(ok=False, message=f"載入 union upload 模組失敗: {exc}")
 
     try:
-        _guild_id, fetched_members = run_coro_sync(
-            functools.partial(run_with_session_context, state, fetch_guild_members)
+        _guild_id, fetched_members = run_raid_request(
+            state,
+            fetch_guild_members,
+            fallback=lambda: run_coro_sync(functools.partial(run_with_session_context, state, fetch_guild_members)),
         )
         guild_members = fetched_members if isinstance(fetched_members, list) else []
         if not guild_members:

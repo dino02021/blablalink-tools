@@ -8,7 +8,9 @@ import threading
 from typing import TYPE_CHECKING
 
 from ..data_store import load_union_account_map
+from ..google_sheets.auth import reuse_gspread_client_for_operation
 from ..jobs.union_raid_download import run_union_raid_download
+from ..jobs.union_raid_session import reuse_raid_browser
 from ..jobs.union_raid_upload import run_union_raid_upload
 from ..log import log_exc
 
@@ -32,10 +34,11 @@ def start_union_raid_update(app: gui_main.App, mode: str, month: str, season: st
 def _update_worker(app, mode: str, month: str, season: str | None = None) -> None:
     """背景執行緒：下載 + 上傳聯盟突襲資料。"""
     try:
-        if mode == "single":
-            _process_single_account(app, month, season)
-        elif mode == "all":
-            _process_all_accounts(app, month, season)
+        with reuse_raid_browser(), reuse_gspread_client_for_operation():
+            if mode == "single":
+                _process_single_account(app, month, season)
+            elif mode == "all":
+                _process_all_accounts(app, month, season)
     except Exception as exc:
         log_exc(exc)
         app.root.after(0, functools.partial(_finish_update, app, False, str(exc)))

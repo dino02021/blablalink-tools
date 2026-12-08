@@ -16,6 +16,7 @@ from ..constants import UNION_RAID_TEMP_FILE
 from ..log import log_exc
 from ..utils import load_session, run_with_session_context
 from .common import JobResult, resolve_account, run_coro_sync
+from .union_raid_session import run_raid_request
 
 
 def _find_latest_union_raid_file() -> Optional[Path]:
@@ -83,12 +84,11 @@ def run_union_raid_download(account: str | None = None, season_id: str | None = 
 
     before_path = _find_latest_union_raid_file()
     try:
-        download_result = run_coro_sync(
-            functools.partial(
-                run_with_session_context,
-                state,
-                functools.partial(_download_union_detail_async, season_id=season_id),
-            )
+        handler = functools.partial(_download_union_detail_async, season_id=season_id)
+        download_result = run_raid_request(
+            state,
+            handler,
+            fallback=lambda: run_coro_sync(functools.partial(run_with_session_context, state, handler)),
         )
     except Exception as exc:  # noqa: BLE001
         log_exc(exc)
