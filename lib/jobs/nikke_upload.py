@@ -21,6 +21,7 @@ from ..healthcheck_config import (
 from ..log import log_exc, log_msg
 from ..utils import load_session, run_with_session_context
 from .common import JobResult, resolve_account, run_coro_sync
+from .nikke_timing import nikke_phase
 
 
 def _find_character_sheet_by_sheet_id(sheet_id: str) -> Tuple[str, str]:
@@ -111,7 +112,8 @@ def run_nikke_upload(
     expected_members: List[Dict[str, Any]] | None = None,
 ) -> JobResult:
     try:
-        union_id, target_sheet_id, target_sheet_name = resolve_character_sheet_for_account(account, sheet_id=sheet_id)
+        with nikke_phase("validate_upload_target"):
+            union_id, target_sheet_id, target_sheet_name = resolve_character_sheet_for_account(account, sheet_id=sheet_id)
     except ValueError as exc:
         return JobResult(ok=False, message=str(exc))
 
@@ -261,12 +263,14 @@ def run_nikke_upload(
             raise ValueError("上傳期間成員順序、練度或變化資料已變更，請重新讀取後再上傳")
         for ws, items in combined_changes.items():
             combined_updates.setdefault(ws, []).extend(items)
-        is_applied, notify_items = _apply_updates(_filter_unchanged_updates(combined_updates, values_by_ws))
+        with nikke_phase("commit_training_cells"):
+            is_applied, notify_items = _apply_updates(_filter_unchanged_updates(combined_updates, values_by_ws))
         if not is_applied:
             raise ValueError("批次上傳失敗")
         ok_count = total_count
         if notify_items:
-            _notify_web_app_batch(notify_items, spreadsheet_id=target_sheet_id)
+            with nikke_phase("wait_for_healthcheck_ack"):
+                _notify_web_app_batch(notify_items, spreadsheet_id=target_sheet_id)
         else:
             log_msg("web app notification skipped: no changed training cells")
     except Exception as exc:  # noqa: BLE001
