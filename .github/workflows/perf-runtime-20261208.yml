@@ -1,0 +1,85 @@
+name: Runtime benchmark (isolated)
+on:
+  push:
+    branches:
+      - perf/github-actions-20261208
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, preload]
+    runs-on: ubuntu-latest
+    container: ${{ matrix.variant == 'preload' && 'mcr.microsoft.com/playwright/python:v1.41.2-jammy' || '' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install baseline runtime
+        if: matrix.variant == 'baseline'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m playwright install chromium
+      - name: Install preloaded runtime
+        if: matrix.variant == 'preload'
+        run: |
+          python -m pip install -r requirements.txt
+      - name: Validate benchmark payloads and Chromium
+        run: |
+          python -m lib.cli.run_job sync-upload --help
+          python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); b=p.chromium.launch(headless=True); b.close(); p.stop()'
+          python -m pytest -q tests/test_sync_upload.py tests/test_sheets_operation_client.py tests/test_sync_upload_failure_flow.py tests/test_union_raid_session.py tests/test_nikke_batch_download.py tests/test_union_raid_season_flow.py
+  cache-prime:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - uses: actions/cache@v4
+        id: browsers
+        with:
+          path: ~/.cache/ms-playwright
+          key: perf-20261208-playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements.txt') }}
+      - name: Install cache-prime runtime
+        run: |
+          python -m pip install -r requirements.txt
+          if [ "${{ steps.browsers.outputs.cache-hit }}" != "true" ]; then python -m playwright install chromium; fi
+      - name: Validate Chromium and sync CLI
+        run: |
+          python -m lib.cli.run_job sync-upload --help
+          python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); b=p.chromium.launch(headless=True); b.close(); p.stop()'
+  cache-hit:
+    needs: cache-prime
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - uses: actions/cache@v4
+        id: browsers
+        with:
+          path: ~/.cache/ms-playwright
+          key: perf-20261208-playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements.txt') }}
+      - name: Install cached runtime
+        run: |
+          python -m pip install -r requirements.txt
+          if [ "${{ steps.browsers.outputs.cache-hit }}" != "true" ]; then python -m playwright install chromium; fi
+      - name: Validate benchmark payloads and Chromium
+        run: |
+          python -m lib.cli.run_job sync-upload --help
+          python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); b=p.chromium.launch(headless=True); b.close(); p.stop()'
+          python -m pytest -q tests/test_sync_upload.py tests/test_sheets_operation_client.py tests/test_sync_upload_failure_flow.py tests/test_union_raid_session.py tests/test_nikke_batch_download.py tests/test_union_raid_season_flow.py
+
