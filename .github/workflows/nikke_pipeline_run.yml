@@ -40,7 +40,7 @@ on:
 jobs:
   nikke_batch_pipeline:
     if: ${{ inputs.verify_parallel_read == true && github.event_name == 'workflow_dispatch' }}
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     env:
       BLABLALINK_CLOUD_DATA_REPO: dino02021/BlaBlaLinkTool-data
       BLABLALINK_CLOUD_DATA_BRANCH: main
@@ -55,10 +55,11 @@ jobs:
         uses: actions/cache@v4
         id: chromium
         with:
-          path: ~/.cache/ms-playwright
+          path: ~/AppData/Local/ms-playwright
           # Reuse the dependency-keyed runtime already warmed by upload sync.
           key: blablalink-sync-playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements.txt') }}
       - name: Install runtime
+        shell: bash
         env:
           CHROMIUM_CACHE_HIT: ${{ steps.chromium.outputs.cache-hit }}
         run: |
