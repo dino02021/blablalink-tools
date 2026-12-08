@@ -15,6 +15,8 @@ from multiprocessing import get_context
 import os
 from pathlib import Path
 import re
+from collections import defaultdict
+from statistics import median
 import tempfile
 import time
 import unicodedata
@@ -93,14 +95,22 @@ class Gate:
 
 
 class _ObservedRequests:
-    def __init__(self, original, gate, reasons):
+    def __init__(self, original, gate, reasons, timings):
         self.original = original
         self.gate = gate
         self.reasons = reasons
+        self.timings = timings
 
     async def post(self, url, **kwargs):
+        started = time.perf_counter()
         await self.gate.acquire()
+        granted = time.perf_counter()
         response = await self.original.post(url, **kwargs)
+        received = time.perf_counter()
+        endpoint = url.rsplit("/", 1)[-1]
+        if self.timings is not None:
+            safe = endpoint if endpoint in {"CheckLogin", "GetUserCharacters", "GetUserCharacterDetails", "GetUnionInfo"} else "other"
+            self.timings[safe].append((granted - started, received - granted))
         code = ""
         body = kwargs.get("data")
         if url.rsplit("/", 1)[-1] in {"GetUserCharacters", "GetUserCharacterDetails"} and isinstance(body, dict):
@@ -117,14 +127,28 @@ class _ObservedRequests:
 
 def _download_worker(account, snapshot, output_dir, gate):
     reasons = {}
+    timings = defaultdict(list) if os.getenv("NIKKE_LATENCY_TRACE") == "1" else None
+    lifetime = time.perf_counter()
+    lifecycle = {"setup": 0., "close": 0.}
 
     async def runner(state, handler):
+        runner_start = time.perf_counter()
+        close_start = None
         async def wrap(ctx):
+            nonlocal close_start
+            lifecycle["setup"] += time.perf_counter() - runner_start
             # Training download's session handler only uses the request API.
             class Context:
-                request = _ObservedRequests(ctx.request, gate, reasons)
-            return await handler(Context())
-        return await run_with_session_context(state, wrap)
+                request = _ObservedRequests(ctx.request, gate, reasons, timings)
+            try:
+                return await handler(Context())
+            finally:
+                close_start = time.perf_counter()
+        try:
+            return await run_with_session_context(state, wrap)
+        finally:
+            if close_start is not None:
+                lifecycle["close"] += time.perf_counter() - close_start
 
     # Child processes are isolated. Keep speculative diagnostics out of public
     # Action logs; only the parent emits count/time/verdict records.
@@ -135,6 +159,14 @@ def _download_worker(account, snapshot, output_dir, gate):
             output_dir=output_dir,
             session_runner=runner,
         )
+    if timings is not None:
+        clauses = []
+        for key, times in sorted(timings.items()):
+            waits, calls = zip(*times)
+            ranked = sorted(calls)
+            p90 = ranked[math.ceil(.90 * len(ranked)) - 1]
+            clauses.append(f"{key}:n={len(times)},gate_s={sum(waits):.3f},response_s={sum(calls):.3f},median_s={median(calls):.3f},p90_s={p90:.3f}")
+        print(f"nikke_trace worker_s={time.perf_counter()-lifetime:.3f} setup_s={lifecycle['setup']:.3f} close_s={lifecycle['close']:.3f} " + " ".join(clauses), flush=True)
     return result, reasons
 
 
@@ -306,7 +338,7 @@ def _expected_historical_pair(raw, readings):
         raise ValueError("Read-only verification did not match the two previously approved misses")
 
 
-def verify_parallel_read(save_local_profile=None):
+def verify_parallel_read(save_local_profile=None, *, profile_only=False):
     """Use a same-snapshot serial reference and exact document equality. No writes."""
     from .nikke_pipeline import _resolve_accounts
 
@@ -324,7 +356,7 @@ def verify_parallel_read(save_local_profile=None):
     with tempfile.TemporaryDirectory(prefix="nikke-read-verification-") as tmp:
         root = Path(tmp)
         summaries = []
-        for parallel, stage in [(False, "serial"), (True, "parallel")]:
+        for parallel, stage in ([(True, "parallel")] if profile_only else [(False, "serial"), (True, "parallel")]):
             readings, dirs, seconds, throttled = _gather(accounts, snapshot, root, parallel, stage)
             if throttled:
                 raise ReadCooldown("Read-only verification stopped on upstream errors")
@@ -340,7 +372,7 @@ def verify_parallel_read(save_local_profile=None):
                 _expected_historical_pair(expected_names, readings)
             print(f"nikke_read_only stage={stage} seconds={seconds:.3f} valid_members=62 rosters=2", flush=True)
             summaries.append(checked)
-        if summaries[0] != summaries[1]:
+        if not profile_only and summaries[0] != summaries[1]:
             raise ValueError("Read-only parity mismatch: do not activate speculative reads")
         profile = {item.guild: item.profile() for item in summaries[0]}
         if approved_profile and parse_profile(approved_profile) != profile:
@@ -350,17 +382,21 @@ def verify_parallel_read(save_local_profile=None):
             fd = os.open(save_local_profile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(profile, handle, sort_keys=True)
-        print("nikke_read_only exact_documents=62 exact_known_missing=2 parity=true", flush=True)
+        if profile_only:
+            print("nikke_read_only valid_members=62 known_error_count=2 protected_profile_checked=" + str(bool(approved_profile)).lower(), flush=True)
+        else:
+            print("nikke_read_only exact_documents=62 exact_known_missing=2 parity=true", flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Read-only training parallel/serial verification")
     parser.add_argument("--verify", action="store_true", required=True)
     parser.add_argument("--save-local-profile", type=Path)
+    parser.add_argument("--profile-only", action="store_true")
     args = parser.parse_args()
     try:
         with patch.object(project_log, "log", lambda _line: None):
-            verify_parallel_read(args.save_local_profile)
+            verify_parallel_read(args.save_local_profile, profile_only=args.profile_only)
     except Exception as exc:
         # No credential, guild, member, file ID or private observations in CI logs.
         print(f"nikke_read_only parity=false category={type(exc).__name__}", flush=True)
