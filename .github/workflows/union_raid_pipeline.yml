@@ -140,6 +140,7 @@ jobs:
           RAID_SCOPE: ${{ inputs.scope }}
           RAID_ACCOUNT: ${{ inputs.account }}
           BLABLALINK_RAID_TIMINGS: "1"
+          BLABLALINK_RAID_PARALLEL_DOWNLOADS: ${{ vars.BLABLALINK_RAID_PARALLEL_DOWNLOADS != '0' && '1' || '0' }}
         run: |
           python -m lib.cli.run_job union-raid-pipeline --mode download --scope "$RAID_SCOPE" --account "$RAID_ACCOUNT"
       - name: Restore Google credentials file
@@ -167,5 +168,6 @@ jobs:
           RAID_ACCOUNT: ${{ inputs.account }}
           RAID_MONTH: ${{ inputs.month }}
           BLABLALINK_RAID_TIMINGS: "1"
+          BLABLALINK_RAID_PARALLEL_DOWNLOADS: ${{ vars.BLABLALINK_RAID_PARALLEL_DOWNLOADS != '0' && '1' || '0' }}
         run: |
           python -m lib.cli.run_job union-raid-pipeline --mode full --scope "$RAID_SCOPE" --account "$RAID_ACCOUNT" --month "$RAID_MONTH"
