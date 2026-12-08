@@ -114,3 +114,40 @@ def test_public_union_selector_refuses_ambiguous_mappings(monkeypatch):
     assert pipeline._resolve_accounts("single", "union:5010") == []
     assert pipeline._resolve_accounts("single", "union:unknown") == []
     assert pipeline._resolve_accounts("all", "") == ["private-login", "first", "second"]
+
+def test_raid_timing_is_opt_in_numeric_only_and_does_not_change_receipt(monkeypatch):
+    logs = []
+    captured = {}
+    response = {
+        "ok": True,
+        "month": "2026/12",
+        "member_count": 1,
+        "updated_spreadsheets": [],
+        "raid_plan_result": "ok: wrote 32 raid plan rows",
+        "raid_timings_ms": {"lock_ms": 18, "prepare_ms": 552, "unknown": "non-numeric",
+                            "context_ms": True, "route_ms": 3_600_001},
+    }
+
+    class Reply:
+        status_code = 200
+        text = json.dumps(response)
+
+        def json(self):
+            return response
+
+    def fake_post(url, **kwargs):
+        captured.update(kwargs["json"])
+        return Reply()
+
+    monkeypatch.setenv("BLABLALINK_RAID_TIMINGS", "1")
+    monkeypatch.setattr(dialog, "UNION_WEB_APP_URL", "https://example.invalid")
+    monkeypatch.setattr(dialog, "log_msg", logs.append)
+    monkeypatch.setattr(requests, "post", fake_post)
+    receipt = {}
+    ok, message = dialog._notify_union_web_app(
+        "2026/12", "plan", [{"member_name": "test"}], raid_plan_receipt=receipt
+    )
+    assert ok and captured["include_raid_timings"] is True
+    assert receipt["result"] == response["raid_plan_result"]
+    assert "raid_timings_ms" not in message
+    assert logs == ["raid_webapp_detail lock_ms=18 prepare_ms=552"]

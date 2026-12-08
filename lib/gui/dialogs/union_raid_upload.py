@@ -1497,6 +1497,9 @@ def _notify_union_web_app(
         "spreadsheet_id": sheet_id,
         "members": members,
     }
+    want_timings = os.getenv("BLABLALINK_RAID_TIMINGS") == "1"
+    if want_timings:
+        payload["include_raid_timings"] = True
     damage_sheet_id = str(damage_sheet_id or "").strip()
     if damage_sheet_id and damage_sheet_id != sheet_id:
         payload["damage_spreadsheet_id"] = damage_sheet_id
@@ -1525,6 +1528,24 @@ def _notify_union_web_app(
                 err = str(parsed.get("error") or parsed.get("message") or body_text or "web app ok=false")
                 return False, err
             if isinstance(parsed, dict):
+                stats = parsed.get("raid_timings_ms")
+                if want_timings and isinstance(stats, dict):
+                    phase_names = (
+                        "lock_ms", "context_ms", "status_open_ms", "prepare_ms",
+                        "plan_ms", "write_calls_ms", "route_ms",
+                    )
+                    numeric = {
+                        name: stats[name] for name in phase_names
+                        if type(stats.get(name)) is int and 0 <= stats[name] <= 3_600_000
+                    }
+                    if numeric:
+                        log_msg("raid_webapp_detail " + " ".join(f"{name}={n}" for name, n in numeric.items()))
+                    # Do not include diagnostic metadata in the existing ACK/status text.
+                    body_text = json.dumps(
+                        {key: value for key, value in parsed.items() if key != "raid_timings_ms"},
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
                 updated = parsed.get("updated_spreadsheets") or []
                 total_cells = 0
                 for item in updated:
