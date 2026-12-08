@@ -50,19 +50,35 @@ jobs:
       BLABLALINK_CLOUD_DATA_TOKEN: ${{ secrets.BLABLALINK_CLOUD_DATA_TOKEN }}
     steps:
       - uses: actions/checkout@v4
+      - name: Pin Playwright for raid only
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          requirements = Path("requirements.txt").read_bytes()
+          previous = b"playwright==1.41.2"
+          lines = requirements.splitlines(keepends=True)
+          matches = [i for i, line in enumerate(lines) if line.strip() == previous]
+          if len(matches) != 1:
+              raise SystemExit("Expected exactly one original Playwright requirement")
+          i = matches[0]
+          lines[i] = lines[i].replace(previous, b"playwright==1.65.3")
+          Path(".github/runtime/raid_actions_requirements.txt").write_bytes(b"".join(lines))
+          PY
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
+          cache-dependency-path: .github/runtime/raid_actions_requirements.txt
       - name: Restore Playwright Chromium
         uses: actions/cache@v4
         id: chromium
         with:
           path: ~/.cache/ms-playwright
-          key: blablalink-sync-playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements.txt') }}
+          key: blablalink-sync-playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/runtime/raid_actions_requirements.txt') }}
       - name: Install runtime
         run: |
-          python -m pip install -r requirements.txt
+          python -m pip install -r .github/runtime/raid_actions_requirements.txt
           if [ "${{ steps.chromium.outputs.cache-hit }}" != "true" ]; then
             python -m playwright install chromium
           fi
