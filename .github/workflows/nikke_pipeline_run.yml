@@ -40,7 +40,7 @@ on:
 jobs:
   nikke_batch_pipeline:
     if: ${{ inputs.verify_parallel_read == true && github.event_name == 'workflow_dispatch' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       BLABLALINK_CLOUD_DATA_REPO: dino02021/BlaBlaLinkTool-data
       BLABLALINK_CLOUD_DATA_BRANCH: main
