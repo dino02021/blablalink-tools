@@ -25,4 +25,4 @@ jobs:
       - name: Compare fixed anonymous endpoint from GitHub and two Cloudflare placements
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: python benchmarks/cloudflare_geo_probe.py
+        run: python benchmarks/cloudflare_geo_cleanup.py
