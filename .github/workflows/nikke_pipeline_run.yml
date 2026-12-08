@@ -62,26 +62,37 @@ jobs:
           Path(".github/runtime/nikke_actions_requirements.txt").write_bytes(b"".join(lines))
           PY
       - uses: actions/setup-python@v5
+        id: python
         with:
           python-version: "3.11"
-          cache: pip
-          cache-dependency-path: .github/runtime/nikke_actions_requirements.txt
-      - name: Restore Playwright Chromium
+      - name: Identify runner image
+        id: runtime_image
+        shell: bash
+        run: echo "os=${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Restore ready-to-run training dependencies
         uses: actions/cache@v4
-        id: chromium
+        id: runtime
         with:
-          path: ~/.cache/ms-playwright
-          # Keep the browser cache separate whenever the training dependency pin changes.
-          key: blablalink-sync-playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/runtime/nikke_actions_requirements.txt') }}
-      - name: Install runtime
+          path: |
+            ${{ runner.temp }}/blablalink-training-runtime/python
+            ${{ runner.temp }}/blablalink-training-runtime/chromium
+          key: blablalink-training-runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.runtime_image.outputs.os }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('.github/runtime/nikke_actions_requirements.txt', '.github/workflows/nikke_pipeline_run.yml') }}
+      - name: Prepare training runtime
+        shell: bash
         env:
-          CHROMIUM_CACHE_HIT: ${{ steps.chromium.outputs.cache-hit }}
+          RUNTIME_CACHE_HIT: ${{ steps.runtime.outputs.cache-hit }}
         run: |
-          python -m pip install -r .github/runtime/nikke_actions_requirements.txt
-          if [ "$CHROMIUM_CACHE_HIT" != "true" ]; then
-            # Training runs headlessly; keep its existing browser fallback.
+          set -euo pipefail
+          runtime="$RUNNER_TEMP/blablalink-training-runtime"
+          export PYTHONPATH="$runtime/python"
+          export PLAYWRIGHT_BROWSERS_PATH="$runtime/chromium"
+          if [ "$RUNTIME_CACHE_HIT" != "true" ] || \
+              ! python -c 'import gspread, playwright' || \
+              ! compgen -G "$PLAYWRIGHT_BROWSERS_PATH/chromium_headless_shell-*/INSTALLATION_COMPLETE" >/dev/null; then
+            python -m pip install --disable-pip-version-check --upgrade --target "$PYTHONPATH" -r .github/runtime/nikke_actions_requirements.txt
             python -m playwright install chromium --only-shell
           fi
+          printf 'PYTHONPATH=%s\nPLAYWRIGHT_BROWSERS_PATH=%s\n' "$PYTHONPATH" "$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
       - name: Prepare runtime directories
         shell: bash
         run: |
