@@ -524,8 +524,39 @@ def _apply_updates(
                 cells[column] = value
 
     requests_body, notify_items = [], []
+    column_labels = {}
+    encoded_cells = {}
+
+    def column_label(column):
+        label = column_labels.get(column)
+        if label is None:
+            label = rowcol_to_a1(1, column)[:-1]
+            column_labels[column] = label
+        return label
+
+    def encode_cells(values):
+        result = []
+        for value in values:
+            value_type = type(value)
+            if value_type is not str and value_type is not bool and value_type is not int:
+                result.append(_user_entered_cell(value))
+                continue
+            # bool and int can compare equal but have different encodings.
+            # Floats bypass the cache, preserving details like signed zero.
+            key = (value_type, value)
+            cell = encoded_cells.get(key)
+            if cell is None:
+                cell = _user_entered_cell(value)
+                encoded_cells[key] = cell
+            result.append(cell)
+        return result
+
     for ws, rows in cells_by_ws.items():
         ranges = []
+        # Coalesce only complete, identical-width spans on consecutive rows.
+        # A rectangular update must never include a cell absent from the plan:
+        # updateCells with userEnteredValue can clear an omitted cell.
+        latest_rectangles = {}
         for row_idx, cells in sorted(rows.items()):
             columns = sorted(cells)
             index = 0
@@ -536,12 +567,21 @@ def _apply_updates(
                 while index < len(columns) and columns[index] == start_col + len(values):
                     values.append(cells[columns[index]])
                     index += 1
-                requests_body.append({"updateCells": {
-                    "start": {"sheetId": ws.id, "rowIndex": row_idx - 1, "columnIndex": start_col - 1},
-                    "rows": [{"values": [_user_entered_cell(value) for value in values]}],
-                    "fields": "userEnteredValue",
-                }})
-                cell_range = f"{rowcol_to_a1(row_idx, start_col)}:{rowcol_to_a1(row_idx, start_col + len(values) - 1)}"
+                span = (start_col, len(values))
+                encoded_row = {"values": encode_cells(values)}
+                previous = latest_rectangles.get(span)
+                if previous is not None and previous[0] == row_idx - 1:
+                    block_rows = previous[1]
+                    block_rows.append(encoded_row)
+                else:
+                    block_rows = [encoded_row]
+                    requests_body.append({"updateCells": {
+                        "start": {"sheetId": ws.id, "rowIndex": row_idx - 1, "columnIndex": start_col - 1},
+                        "rows": block_rows,
+                        "fields": "userEnteredValue",
+                    }})
+                latest_rectangles[span] = (row_idx, block_rows)
+                cell_range = f"{column_label(start_col)}{row_idx}:{column_label(start_col + len(values) - 1)}{row_idx}"
                 ranges.append(cell_range)
         if ranges:
             notify_items.append({"sheet_name": ws.title, "ranges": ranges})
@@ -605,18 +645,17 @@ def _filter_unchanged_updates(updates_by_ws, values_by_ws):
     for ws, items in updates_by_ws.items():
         for row, column, values in items:
             original = _source_slice(ws, row, column, len(values), values_by_ws)
-            index = 0
-            while index < len(values):
+            first = None
+            for index, value in enumerate(values):
                 old_value = original[index] if index < len(original) else ""
-                if _is_same_value(old_value, values[index]):
-                    index += 1
-                    continue
-                first = index
-                run = []
-                while index < len(values) and not _is_same_value(original[index] if index < len(original) else "", values[index]):
-                    run.append(values[index])
-                    index += 1
-                changed.setdefault(ws, []).append((row, column + first, run))
+                if _is_same_value(old_value, value):
+                    if first is not None:
+                        changed.setdefault(ws, []).append((row, column + first, values[first:index]))
+                        first = None
+                elif first is None:
+                    first = index
+            if first is not None:
+                changed.setdefault(ws, []).append((row, column + first, values[first:]))
     return changed
 
 
