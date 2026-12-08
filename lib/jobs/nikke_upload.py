@@ -144,22 +144,23 @@ def run_nikke_upload(
     ok_count = 0
     failed_files: List[Dict[str, str]] = []
     try:
-        cli = get_gspread_client()
-        sh = cli.open_by_key(target_sheet_id)
-        snapshot = healthcheck_snapshot or load_healthcheck_snapshot()
-        ensure_healthcheck_snapshot_current(snapshot)
-        worksheets = sh.worksheets()
-        main_sheets = _collect_character_sheets(worksheets)
-        change_sheet = _find_change_sheet(worksheets)
-        member_sheet = _find_member_sheet(worksheets)
-        if len(main_sheets) != 5 or change_sheet is None or member_sheet is None:
-            raise ValueError("目標試算表缺少五屬性練度表、變化表或成員名稱表")
-        training_sheets = main_sheets + [change_sheet]
-        values_by_ws = _read_training_values(sh, [member_sheet] + training_sheets)
-        header_fingerprint = validate_training_headers(
-            sh, snapshot, worksheets=training_sheets,
-            values_by_sheet={ws.title: values for ws, values in values_by_ws.items()},
-        )
+        with nikke_phase("upload_sheet_initial_read"):
+            cli = get_gspread_client()
+            sh = cli.open_by_key(target_sheet_id)
+            snapshot = healthcheck_snapshot or load_healthcheck_snapshot()
+            ensure_healthcheck_snapshot_current(snapshot)
+            worksheets = sh.worksheets()
+            main_sheets = _collect_character_sheets(worksheets)
+            change_sheet = _find_change_sheet(worksheets)
+            member_sheet = _find_member_sheet(worksheets)
+            if len(main_sheets) != 5 or change_sheet is None or member_sheet is None:
+                raise ValueError("目標試算表缺少五屬性練度表、變化表或成員名稱表")
+            training_sheets = main_sheets + [change_sheet]
+            values_by_ws = _read_training_values(sh, [member_sheet] + training_sheets)
+            header_fingerprint = validate_training_headers(
+                sh, snapshot, worksheets=training_sheets,
+                values_by_sheet={ws.title: values for ws, values in values_by_ws.items()},
+            )
         change_nick_to_row, change_header_pos = _load_change_headers(change_sheet, values_by_ws)
 
         nick_to_row_by_ws, member_id_to_nick, member_id_to_row_by_ws, header_pos = _load_sheet_headers(
@@ -252,15 +253,16 @@ def run_nikke_upload(
             change_header_pos,
             values_by_ws=values_by_ws,
         )
-        ensure_healthcheck_snapshot_current(snapshot)
-        latest_values = _read_training_values(sh, [member_sheet] + training_sheets)
-        if validate_training_headers(
-            sh, snapshot, worksheets=training_sheets,
-            values_by_sheet={ws.title: values for ws, values in latest_values.items()},
-        ) != header_fingerprint:
-            raise ValueError("角色練度表頭已變更，請重新下載後再上傳")
-        if latest_values != values_by_ws:
-            raise ValueError("上傳期間成員順序、練度或變化資料已變更，請重新讀取後再上傳")
+        with nikke_phase("upload_sheet_final_read"):
+            ensure_healthcheck_snapshot_current(snapshot)
+            latest_values = _read_training_values(sh, [member_sheet] + training_sheets)
+            if validate_training_headers(
+                sh, snapshot, worksheets=training_sheets,
+                values_by_sheet={ws.title: values for ws, values in latest_values.items()},
+            ) != header_fingerprint:
+                raise ValueError("角色練度表頭已變更，請重新下載後再上傳")
+            if latest_values != values_by_ws:
+                raise ValueError("上傳期間成員順序、練度或變化資料已變更，請重新讀取後再上傳")
         for ws, items in combined_changes.items():
             combined_updates.setdefault(ws, []).extend(items)
         with nikke_phase("commit_training_cells"):
