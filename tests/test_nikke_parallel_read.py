@@ -112,6 +112,7 @@ def test_gate_stops_launches_on_429_and_observes_retry_after():
 
 @pytest.mark.parametrize("prefetch_outcome", ["good", "fallback", "throttled"])
 def test_pipeline_never_uploads_speculative_data_on_failed_guard(prefetch_outcome, pair, monkeypatch):
+    from lib.jobs.session_runtime import _active_browser
     readings, folders, profile = pair
     events = []
     monkeypatch.setenv(parallel.PROFILE_ENV, json.dumps(profile))
@@ -120,6 +121,7 @@ def test_pipeline_never_uploads_speculative_data_on_failed_guard(prefetch_outcom
     monkeypatch.setattr(nikke_pipeline, "resolve_character_sheet_target", lambda guild: (guild + "-sheet", "Fixture"))
 
     def prepare(*_args):
+        assert _active_browser.get() is None
         events.append("prepare isolated reads")
         if prefetch_outcome == "throttled":
             raise parallel.ReadCooldown("provider throttled")
@@ -132,6 +134,7 @@ def test_pipeline_never_uploads_speculative_data_on_failed_guard(prefetch_outcom
         return readings[0 if account == "A" else 1][0]
 
     def upload(account, **kwargs):
+        assert (_active_browser.get() is not None) == (prefetch_outcome == "good")
         directory = kwargs.get("input_dir")
         if prefetch_outcome == "good":
             assert directory == folders[0 if account == "A" else 1]
@@ -145,6 +148,7 @@ def test_pipeline_never_uploads_speculative_data_on_failed_guard(prefetch_outcom
     monkeypatch.setattr(nikke_pipeline, "run_nikke_upload", upload)
 
     result = nikke_pipeline.run_nikke_pipeline(scope="all")
+    assert _active_browser.get() is None
     if prefetch_outcome == "good":
         assert result.ok and events == ["prepare isolated reads", "write A", "ack A", "write B", "ack B"]
     elif prefetch_outcome == "fallback":

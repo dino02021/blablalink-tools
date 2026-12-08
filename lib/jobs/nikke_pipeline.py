@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -185,7 +186,7 @@ def run_nikke_pipeline(
     *,
     target_member_sheet_id: str | None = None,
 ) -> JobResult:
-    with reuse_gspread_client_for_operation(), nikke_phase("complete_job"):
+    with reuse_gspread_client_for_operation(), nikke_phase("complete_job"), ExitStack() as upload_scope:
         # Stage speculative data separately from legacy serial files and remove it
         # after all writes/ACKs. One failure invalidates the entire speculative set.
         target_sheet = str(target_member_sheet_id or "").strip()
@@ -204,7 +205,7 @@ def run_nikke_pipeline(
         profile = parse_profile(os.getenv(PROFILE_ENV, ""))
         if profile is not None and str(scope or "").strip().lower() == "all" and not target_member_id:
             with tempfile.TemporaryDirectory(prefix="nikke-read-prefetch-") as tmp:
-                return _run_nikke_pipeline(scope, account, target_member_id, Path(tmp), profile)
+                return _run_nikke_pipeline(scope, account, target_member_id, Path(tmp), profile, upload_scope=upload_scope)
         return _run_nikke_pipeline(scope, account, target_member_id)
 
 
@@ -216,6 +217,7 @@ def _run_nikke_pipeline(
     profile=None,
     *,
     member_route: tuple[str, str, str] | None = None,
+    upload_scope: ExitStack | None = None,
 ) -> JobResult:
     scope_text = str(scope or "single").strip().lower() or "single"
     if scope_text not in {"single", "all"}:
@@ -248,6 +250,12 @@ def _run_nikke_pipeline(
                 prefetched = prepare_parallel_reads(accounts, snapshot, staging, profile)
         except ReadCooldown as exc:
             return JobResult(ok=False, message=str(exc), outputs={"_summary_only": True})
+
+    # The accepted staged files are isolated. Reuse only the browser process
+    # that verifies each alliance just before its original upload, never its
+    # cookies, context, workbook, write, or ACK. Legacy fallback is untouched.
+    if prefetched is not None and upload_scope is not None:
+        upload_scope.enter_context(reuse_browser_for_operation())
 
     for account_index, slug in enumerate(accounts, start=1):
         download_kwargs = {
