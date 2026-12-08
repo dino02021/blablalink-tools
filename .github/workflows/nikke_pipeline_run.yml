@@ -37,6 +37,11 @@ on:
         required: false
         type: string
 
+      member_sheet_id:
+        description: "Exact authoritative training spreadsheet for the targeted member"
+        required: false
+        type: string
+
 jobs:
   nikke_batch_pipeline:
     runs-on: ubuntu-latest
@@ -153,9 +158,10 @@ jobs:
           ACCOUNT: ${{ inputs.account }}
           SCOPE: ${{ inputs.scope }}
           MEMBER_ID: ${{ inputs.member_id }}
+          MEMBER_SHEET_ID: ${{ inputs.member_sheet_id }}
         run: |
           if [ "$VERIFY_PARALLEL_READ" = "true" ]; then
-            if [ "$SCOPE" != "all" ] || [ -n "$ACCOUNT" ] || [ -n "$MEMBER_ID" ]; then
+            if [ "$SCOPE" != "all" ] || [ -n "$ACCOUNT" ] || [ -n "$MEMBER_ID" ] || [ -n "$MEMBER_SHEET_ID" ]; then
               echo "Read-only parity verification requires all accounts and no overrides" >&2
               exit 1
             fi
@@ -170,4 +176,5 @@ jobs:
           fi
           MEMBER_ARGS=()
           if [ -n "$MEMBER_ID" ]; then MEMBER_ARGS+=(--member-id "$MEMBER_ID"); fi
+          if [ -n "$MEMBER_SHEET_ID" ]; then MEMBER_ARGS+=(--member-sheet-id "$MEMBER_SHEET_ID"); fi
           python -m lib.cli.run_job nikke-pipeline --scope "$SCOPE" --account "$ACCOUNT" "${MEMBER_ARGS[@]}"

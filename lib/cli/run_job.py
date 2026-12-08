@@ -47,6 +47,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_nikke_pipeline.add_argument("--account", default="", help="Account slug.")
     p_nikke_pipeline.add_argument("--member-id", default="", help="Optional BlaBla member ID to update only one member.")
 
+    p_nikke_pipeline.add_argument("--member-sheet-id", default="", help="Exact authoritative spreadsheet route for a member update.")
+
     p_nikke_upload = sub.add_parser("nikke-upload", help="Upload Nikke data.")
     p_nikke_upload.add_argument("--account", default="", help="Account slug.")
     p_nikke_upload.add_argument("--files-json", default="", help="JSON array of filenames to upload.")
@@ -117,6 +119,7 @@ def main(argv: list[str] | None = None) -> int:
             scope=args.scope,
             account=args.account or None,
             target_member_id=args.member_id or None,
+            **({"target_member_sheet_id": args.member_sheet_id} if args.member_sheet_id else {}),
         )
     elif args.command == "nikke-upload":
         files = None

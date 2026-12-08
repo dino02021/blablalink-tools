@@ -10,7 +10,8 @@ from pathlib import Path
 import tempfile
 from typing import Any, Dict, List
 
-from ..data_store import load_union_account_map
+from ..constants import CHAR_DETAILS_TYPE
+from ..data_store import load_sheets, load_union_account_map
 from ..google_sheets.auth import reuse_gspread_client_for_operation
 from ..healthcheck_config import load_healthcheck_snapshot
 from .common import JobResult, resolve_account
@@ -89,6 +90,28 @@ def _resolve_accounts(scope: str, account: str | None) -> List[str]:
     return accounts
 
 
+def _resolve_member_route(sheet_id: str) -> tuple[str, str]:
+    """Resolve a trusted lookup's exact spreadsheet ID to one configured account."""
+    sheets, _ = load_sheets()
+    character_sheets = [row for row in sheets if str(row.get("type") or "").strip() == CHAR_DETAILS_TYPE]
+    matching = [
+        row for row in character_sheets if str(row.get("sheet_id") or "").strip() == sheet_id
+    ]
+    if len(matching) != 1:
+        raise ValueError("Unknown or ambiguous member training spreadsheet")
+    guild_id = str(matching[0].get("union_id") or "").strip()
+    if not guild_id or sum(
+        str(row.get("union_id") or "").strip() == guild_id for row in character_sheets
+    ) != 1:
+        raise ValueError("Ambiguous member training union mapping")
+
+    mapping = _load_union_account_map_from_env()
+    accounts = [row["username"] for row in mapping if row["union_id"] == guild_id]
+    if len(accounts) != 1 or sum(row["username"] == accounts[0] for row in mapping) != 1:
+        raise ValueError("Unknown or ambiguous member training account")
+    return guild_id, accounts[0]
+
+
 def _failure_entry(account: str, stage: str, result: JobResult | None = None, message: str | None = None) -> Dict[str, Any]:
     entry: Dict[str, Any] = {
         "account": account,
@@ -158,10 +181,23 @@ def run_nikke_pipeline(
     scope: str = "single",
     account: str | None = None,
     target_member_id: str | None = None,
+    *,
+    target_member_sheet_id: str | None = None,
 ) -> JobResult:
     with reuse_gspread_client_for_operation(), nikke_phase("complete_job"):
         # Stage speculative data separately from legacy serial files and remove it
         # after all writes/ACKs. One failure invalidates the entire speculative set.
+        target_sheet = str(target_member_sheet_id or "").strip()
+        if target_sheet:
+            if not str(target_member_id or "").strip() or (
+                str(scope or "").strip().lower() != "all" or str(account or "").strip()
+            ):
+                return JobResult(ok=False, message="Member spreadsheet routing requires a member ID and no account override")
+            try:
+                union, slug = _resolve_member_route(target_sheet)
+            except ValueError as exc:
+                return JobResult(ok=False, message=str(exc))
+            return _run_nikke_pipeline("single", None, target_member_id, member_route=(union, slug, target_sheet))
         profile = parse_profile(os.getenv(PROFILE_ENV, ""))
         if profile is not None and str(scope or "").strip().lower() == "all" and not target_member_id:
             with tempfile.TemporaryDirectory(prefix="nikke-read-prefetch-") as tmp:
@@ -175,12 +211,14 @@ def _run_nikke_pipeline(
     target_member_id: str | None,
     staging: Path | None = None,
     profile=None,
+    *,
+    member_route: tuple[str, str, str] | None = None,
 ) -> JobResult:
     scope_text = str(scope or "single").strip().lower() or "single"
     if scope_text not in {"single", "all"}:
         return JobResult(ok=False, message=f"Unsupported scope: {scope}")
 
-    accounts = _resolve_accounts(scope_text, account)
+    accounts = [member_route[1]] if member_route else _resolve_accounts(scope_text, account)
     if not accounts:
         if scope_text == "all":
             return JobResult(ok=False, message="No accounts found in BLABLALINK_UNION_ACCOUNT_MAP_JSON")
@@ -215,12 +253,31 @@ def _run_nikke_pipeline(
         }
         if str(target_member_id or "").strip():
             download_kwargs["target_member_id"] = str(target_member_id).strip()
+        if member_route:
+            download_kwargs["expected_member_route"] = (member_route[0], member_route[2])
         staged_directory = None
         if prefetched is None:
             with nikke_phase("download", account_index):
                 download_result = run_nikke_batch_download(**download_kwargs)
         else:
             download_result, staged_directory = prefetched[slug]
+
+        if member_route:
+            # A routed job must positively prove the sole requested member. A
+            # changed alliance, missing member, or partial result is a failure,
+            # never a successful skip or an invitation to scan other accounts.
+            expected_members = download_result.outputs.get("expected_members", [])
+            if (
+                not download_result.ok
+                or str(download_result.outputs.get("guild_id") or "").strip() != member_route[0]
+                or len(download_result.outputs.get("files") or []) != 1
+                or not isinstance(expected_members, list)
+                or len(expected_members) != 1
+                or not isinstance(expected_members[0], dict)
+                or str(expected_members[0].get("member_id") or "").strip() != str(target_member_id).strip()
+            ):
+                failures.append(_failure_entry(slug, "download", message="Routed member could not be verified in its configured alliance"))
+                continue
 
         if not download_result.ok and not download_result.outputs.get("is_upload_ready"):
             if download_result.outputs.get("skip_reason"):
@@ -249,8 +306,15 @@ def _run_nikke_pipeline(
         try:
             target_sheet_id, target_sheet_name = resolve_character_sheet_target(guild_id)
         except ValueError as exc:
+            if member_route:
+                failures.append(_failure_entry(slug, "download", message="Member training spreadsheet mapping changed"))
+                continue
             skipped_count += 1
             skipped.append({"account": slug, "union_id": guild_id, "message": str(exc)})
+            continue
+
+        if member_route and target_sheet_id != member_route[2]:
+            failures.append(_failure_entry(slug, "download", message="Member training spreadsheet mapping changed"))
             continue
 
         if not download_result.ok:

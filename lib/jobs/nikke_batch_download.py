@@ -77,17 +77,22 @@ async def _batch_download_with_ctx(
     healthcheck_snapshot: HealthcheckSnapshot,
     target_member_id: str | None = None,
     output_dir: Path | None = None,
+    expected_member_route: tuple[str, str] | None = None,
 ) -> Dict[str, Any]:
     with nikke_phase("lookup_download_account"):
         guild_id, _fetched_open_id, nikke_area_id = await fetch_union_info(ctx)
     target_guild_id = str(guild_id or "").strip()
     target_nikke_area_id = str(nikke_area_id or "").strip()
+    if expected_member_route and target_guild_id != expected_member_route[0]:
+        raise ValueError("Live alliance does not match the configured member route")
     if not target_guild_id or not target_nikke_area_id:
         return {"guild_id": "", "files": [], "ok_count": 0, "total_count": 0}
     try:
         target_sheet_id, _target_sheet_name = resolve_character_sheet_target(target_guild_id)
     except ValueError as exc:
         return {"guild_id": target_guild_id, "files": [], "ok_count": 0, "total_count": 0, "skip_reason": str(exc)}
+    if expected_member_route and target_sheet_id != expected_member_route[1]:
+        raise ValueError("Member training spreadsheet mapping changed")
     with nikke_phase("download_sheet_preflight"):
         spreadsheet = get_gspread_client().open_by_key(target_sheet_id)
         ensure_healthcheck_snapshot_current(healthcheck_snapshot)
@@ -109,6 +114,8 @@ async def _batch_download_with_ctx(
             if isinstance(member, dict)
             and str(member.get("member_id", "") or "").strip() == target_id
         ]
+        if expected_member_route and (guild_id != target_guild_id or len(members) != 1):
+            raise ValueError("Routed member is missing or ambiguous in the live alliance")
         if not members:
             return {
                 "guild_id": guild_id,
@@ -208,6 +215,7 @@ def run_nikke_batch_download(
     *,
     output_dir: Path | None = None,
     session_runner=None,
+    expected_member_route: tuple[str, str] | None = None,
 ) -> JobResult:
     slug = resolve_account(account)
     artifact_dir = output_dir if output_dir is not None else CHAR_DETAILS_DIR
@@ -232,6 +240,7 @@ def run_nikke_batch_download(
                     function_id_targets=snapshot.function_id_targets,
                     healthcheck_snapshot=snapshot,
                     target_member_id=target_member_id,
+                    **({"expected_member_route": expected_member_route} if expected_member_route is not None else {}),
                     **({'output_dir': output_dir} if output_dir is not None else {}),
                 ),
             )
