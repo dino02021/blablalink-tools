@@ -10,6 +10,8 @@ import threading
 import asyncio
 import base64
 import hashlib
+from time import perf_counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -496,14 +498,13 @@ def _upload_to_sheets(
         log_msg(f"union_upload fail open_sheet exception={exc}")
         raise ValueError("找不到目標工作表") from exc
 
-    id_to_name, id_to_image_url = _load_nikke_upload_maps()
-    step_cols = _extract_step_columns(ws)
+    layout_start = perf_counter()
+    id_to_name, id_to_image_url, step_cols, member_rows = _load_raid_upload_inputs(sh, ws)
+    if os.getenv("BLABLALINK_RAID_TIMINGS") == "1":
+        log_msg(f"raid_upload_detail phase=catalog_and_layout seconds={perf_counter()-layout_start:.3f}")
     if not step_cols:
         log_msg(f"union_upload fail step_columns_empty ws={ws.title}")
         return False, False, "找不到一~五王欄位"
-
-    rows = ws.col_values(1)
-    member_rows = _extract_member_rows(sh, ws, rows)
     if not member_rows:
         log_msg(f"union_upload member_rows_empty ws={ws.title}, fallback_to_generated_slots")
 
@@ -663,6 +664,7 @@ def _upload_to_sheets(
                     _build_row_update(row_idx, cols["level_col"], ["\n".join(level_lines)])
                 )
 
+    write_start = perf_counter()
     patch_applied = _apply_changed_raid_grid(
         sh, ws, needed_rows, a_updates + total_payload, image_payload, damage_cells,
         {**top_row_heights, **image_row_heights},
@@ -682,6 +684,8 @@ def _upload_to_sheets(
         _apply_batch_updates(ws, total_payload)
         _apply_formula_updates(ws, image_payload)
         _apply_damage_cells_with_color(sh, ws, damage_cells)
+    if os.getenv("BLABLALINK_RAID_TIMINGS") == "1":
+        log_msg(f"raid_upload_detail phase=sheet_commit_and_diff_read seconds={perf_counter()-write_start:.3f}")
     log_msg(
         "union_upload apply_updates "
         f"names={len(a_updates)} values={len(total_payload)} images={len(image_payload)} damage_cells={len(damage_cells)}"
@@ -702,6 +706,7 @@ def _upload_to_sheets(
             "union_upload webapp_target "
             f"union_id={notify_union_id or '-'} damage_sheet_id={sheet_id} raid_plan_sheet_id={notify_sheet_id}"
         )
+    ack_start = perf_counter()
     web_ok, web_msg = _notify_union_web_app(
         month,
         notify_sheet_id,
@@ -710,6 +715,8 @@ def _upload_to_sheets(
         union_id=notify_union_id,
         raid_plan_receipt=raid_plan_receipt,
     )
+    if os.getenv("BLABLALINK_RAID_TIMINGS") == "1":
+        log_msg(f"raid_upload_detail phase=webapp_ack seconds={perf_counter()-ack_start:.3f}")
     log_msg(f"union_upload webapp members={len(web_members)} ok={web_ok} msg={web_msg}")
     return True, web_ok, web_msg
 
@@ -772,8 +779,47 @@ def _calc_total_damage(item: Dict[str, Any]) -> int:
     return total
 
 
-def _extract_step_columns(ws) -> Dict[int, Dict[str, int]]:
-    headers = ws.row_values(1)
+def _load_raid_upload_inputs(sh, ws):
+    """Overlap asset fetch with the independent sheet reads; never move a write."""
+    # The worker reads asset catalogs only. Access to gspread remains on the
+    # calling thread, so the existing Sheets session is not shared.
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="raid-catalog") as pool:
+        catalog = pool.submit(_load_nikke_upload_maps)
+        headers, rows = _read_raid_header_and_column(ws)
+        step_cols = (_extract_step_columns(ws) if headers is None
+                     else _extract_step_columns(ws, headers=headers))
+        member_rows = []
+        if step_cols:
+            if rows is None:
+                rows = ws.col_values(1)
+            member_rows = _extract_member_rows(sh, ws, rows)
+        id_to_name, id_to_image_url = catalog.result()
+    return id_to_name, id_to_image_url, step_cols, member_rows
+
+
+def _read_raid_header_and_column(ws):
+    """Read labels and column A in one request; retain the original on uncertainty."""
+    batch = getattr(ws, "batch_get", None)
+    if callable(batch):
+        try:
+            headers, column = batch(["A1:1", "A1:A"], value_render_option="FORMATTED_VALUE")
+            if (len(headers) <= 1 and all(isinstance(row, list) for row in headers)
+                    and all(isinstance(row, list) and len(row) <= 1 for row in column)):
+                return (list(headers[0]) if headers else [],
+                        [row[0] if row else "" for row in column])
+        except gspread.exceptions.APIError as exc:
+            # Only fallback for a clear bad-request response. Quota and auth
+            # errors, or uncertain transport failures, retain fail-fast behavior.
+            if getattr(getattr(exc, "response", None), "status_code", None) != 400:
+                raise
+        except (ValueError, TypeError):
+            pass
+    return None, None
+
+
+def _extract_step_columns(ws, *, headers=None) -> Dict[int, Dict[str, int]]:
+    if headers is None:
+        headers = ws.row_values(1)
     label_to_step = {
         "一王": 1,
         "二王": 2,

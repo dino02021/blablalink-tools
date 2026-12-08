@@ -240,3 +240,60 @@ def test_upload_noop_still_posts_exact_web_payload(monkeypatch):
     assert calls[0][:2] == ("2026/12", "plan")
     assert calls[0][2][0]["attacks"][0]["team_names"][0] == "Rapi"
     assert calls[0][3]["damage_sheet_id"] == "damage"
+
+
+def test_raid_layout_batch_returns_formatted_values_and_keeps_inner_blanks():
+    calls = []
+
+    def batch(ranges, **params):
+        calls.append((ranges, params))
+        return [[["Name", "", "Boss A"]], [["Name"], [], ["Member"]]]
+
+    headers, column = dialog._read_raid_header_and_column(SimpleNamespace(batch_get=batch))
+    assert calls == [(["A1:1", "A1:A"], {"value_render_option": "FORMATTED_VALUE"})]
+    assert headers == ["Name", "", "Boss A"]
+    assert column == ["Name", "", "Member"]
+
+
+def test_raid_layout_batch_distinguishes_empty_from_unsupported_shape():
+    assert dialog._read_raid_header_and_column(SimpleNamespace(batch_get=lambda *_a, **_k: [[], []])) == ([], [])
+    assert dialog._read_raid_header_and_column(SimpleNamespace(batch_get=lambda *_a, **_k: [[], [["a", "b"]]])) == (None, None)
+    assert dialog._read_raid_header_and_column(SimpleNamespace()) == (None, None)
+
+
+def test_raid_layout_batch_does_not_retry_quota_error(monkeypatch):
+    class QuotaError(Exception):
+        response = SimpleNamespace(status_code=429)
+
+    def batch(*_a, **_k):
+        raise QuotaError()
+
+    monkeypatch.setattr(dialog.gspread.exceptions, "APIError", QuotaError)
+    with pytest.raises(QuotaError):
+        dialog._read_raid_header_and_column(SimpleNamespace(batch_get=batch))
+
+
+def test_raid_layout_and_catalog_reads_overlap_without_sharing_sheets(monkeypatch):
+    from threading import Event, get_ident
+
+    caller = get_ident()
+    catalog_running = Event()
+    layout_running = Event()
+
+    def catalog():
+        assert get_ident() != caller
+        catalog_running.set()
+        assert layout_running.wait(2)
+        return {1: "one"}, {1: "icon"}
+
+    def read_layout(_):
+        assert get_ident() == caller
+        assert catalog_running.wait(2)
+        layout_running.set()
+        return ["Header"], ["Header", "Member"]
+
+    monkeypatch.setattr(dialog, "_load_nikke_upload_maps", catalog)
+    monkeypatch.setattr(dialog, "_read_raid_header_and_column", read_layout)
+    monkeypatch.setattr(dialog, "_extract_step_columns", lambda _ws, **_k: {1: {"damage_col": 3}})
+    monkeypatch.setattr(dialog, "_extract_member_rows", lambda _sh, _ws, rows: [len(rows)])
+    assert dialog._load_raid_upload_inputs(None, None) == ({1: "one"}, {1: "icon"}, {1: {"damage_col": 3}}, [2])
