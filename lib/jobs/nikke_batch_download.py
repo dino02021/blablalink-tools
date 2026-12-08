@@ -23,6 +23,7 @@ from ..healthcheck_config import (
     validate_training_headers,
 )
 from ..google_sheets.auth import get_gspread_client
+from ..google_sheets.workbook_metadata import initial_training_worksheets, open_training_workbook
 from ..log import log_exc
 from ..utils import load_session, run_with_session_context
 from .common import JobResult, resolve_account, run_coro_sync
@@ -95,9 +96,13 @@ async def _batch_download_with_ctx(
     if expected_member_route and target_sheet_id != expected_member_route[1]:
         raise ValueError("Member training spreadsheet mapping changed")
     with nikke_phase("download_sheet_preflight"):
-        spreadsheet = get_gspread_client().open_by_key(target_sheet_id)
+        spreadsheet = open_training_workbook(get_gspread_client(), target_sheet_id)
         ensure_healthcheck_snapshot_current(healthcheck_snapshot)
-        header_fingerprint = validate_training_headers(spreadsheet, healthcheck_snapshot)
+        worksheets = initial_training_worksheets(spreadsheet, fallback=False)
+        header_fingerprint = validate_training_headers(
+            spreadsheet, healthcheck_snapshot,
+            **({"worksheets": worksheets} if worksheets is not None else {}),
+        )
         healthcheck_context = build_download_context(healthcheck_snapshot, target_sheet_id, header_fingerprint)
     with nikke_phase("fetch_roster"):
         guild_id, members = await fetch_guild_members(

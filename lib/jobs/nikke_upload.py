@@ -153,6 +153,7 @@ def run_nikke_upload(
 
     try:
         from ..google_sheets.auth import get_gspread_client
+        from ..google_sheets.workbook_metadata import initial_training_worksheets, open_training_workbook
         from ..gui.dialogs.nikke_upload import (
             _apply_updates,
             _build_updates,
@@ -175,10 +176,10 @@ def run_nikke_upload(
     try:
         with nikke_phase("upload_sheet_initial_read"):
             cli = get_gspread_client()
-            sh = cli.open_by_key(target_sheet_id)
+            sh = open_training_workbook(cli, target_sheet_id)
             snapshot = healthcheck_snapshot or load_healthcheck_snapshot()
             ensure_healthcheck_snapshot_current(snapshot)
-            worksheets = sh.worksheets()
+            worksheets = initial_training_worksheets(sh)
             main_sheets = _collect_character_sheets(worksheets)
             change_sheet = _find_change_sheet(worksheets)
             member_sheet = _find_member_sheet(worksheets)
