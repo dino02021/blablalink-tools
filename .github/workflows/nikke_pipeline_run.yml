@@ -1,49 +1,10 @@
 name: nikke_pipeline
-
-on:
-  workflow_dispatch:
-    inputs:
-      scheduler_source:
-        description: "Optional scheduler source"
-        required: false
-        type: string
-      scheduler_job_name:
-        description: "Optional scheduler job name"
-        required: false
-        type: string
-      scheduler_fire_time:
-        description: "Optional scheduler fire time"
-        required: false
-        type: string
-      scope:
-        description: "Account scope"
-        required: true
-        type: choice
-        default: all
-        options:
-          - single
-          - all
-      account:
-        description: "Override account slug"
-        required: false
-        type: string
-      verify_parallel_read:
-        description: "Verify serial and parallel reading only; never upload or notify"
-        required: false
-        default: false
-        type: boolean
-      member_id:
-        description: "Optional BlaBla member ID; limits the upload to one member"
-        required: false
-        type: string
-
+on: workflow_dispatch
+permissions:
+  contents: read
 jobs:
-  nikke_batch_pipeline:
+  seed:
     runs-on: ubuntu-latest
-    env:
-      BLABLALINK_CLOUD_DATA_REPO: dino02021/BlaBlaLinkTool-data
-      BLABLALINK_CLOUD_DATA_BRANCH: main
-      BLABLALINK_CLOUD_DATA_TOKEN: ${{ secrets.BLABLALINK_CLOUD_DATA_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - name: Pin Playwright for training only
@@ -93,81 +54,195 @@ jobs:
             python -m playwright install chromium --only-shell
           fi
           printf 'PYTHONPATH=%s\nPLAYWRIGHT_BROWSERS_PATH=%s\n' "$PYTHONPATH" "$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
-      - name: Prepare runtime directories
-        shell: bash
+      - name: Smoke the real runtime and inspect package versions
         run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          mkdir -p "$SETTINGS_DIR"
-      - name: Restore session file
-        shell: bash
-        env:
-          BLABLALINK_SESSIONS_JSON: ${{ secrets.BLABLALINK_SESSIONS_JSON }}
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          printf '%s' "$BLABLALINK_SESSIONS_JSON" > "$SETTINGS_DIR/sessions.json"
-      - name: Restore union account map
-        if: ${{ inputs.scope == 'all' }}
-        shell: bash
-        env:
-          BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          SETTINGS_DIR="$SETTINGS_DIR" python - <<'PY'
-          import base64
-          import json
-          import os
-          from pathlib import Path
-
-          raw = os.environ.get("BLABLALINK_UNION_ACCOUNT_MAP_JSON", "").strip()
-          if not raw:
-              raise SystemExit("Missing BLABLALINK_UNION_ACCOUNT_MAP_JSON")
-
+          set -euo pipefail
+          python -m lib.cli.run_job --help >/dev/null
+          python - <<'PY'
+          from importlib.metadata import version
+          from lib.jobs.session_runtime import _OperationBrowser
+          import json, pathlib, os
+          packages = ("playwright", "gspread", "google-auth", "ttkbootstrap", "screeninfo", "pytest", "pytest-asyncio", "greenlet", "pillow", "requests", "urllib3")
+          versions = {pkg: version(pkg) for pkg in packages}
+          assert [versions[p] for p in packages[:3]] == ["1.65.3", "5.12.0", "2.23.4"]
+          print("VERSIONS=" + json.dumps(versions, sort_keys=True), flush=True)
+          state = {"cookies": [], "origins": []}
+          worker = _OperationBrowser()
+          async def browser_smoke(context):
+              page = await context.new_page()
+              await page.goto("data:text/html,<title>runtime-ok</title>")
+              assert await page.title() == "runtime-ok"
+          async def request_smoke(context):
+              assert context.request
           try:
-              data = json.loads(raw)
-          except Exception:
-              data = json.loads(base64.b64decode(raw.encode("utf-8"), validate=True).decode("utf-8"))
-
-          path = Path(os.environ["SETTINGS_DIR"]) / "union_account_map.json"
-          path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+              worker.run_request(state, request_smoke)
+              worker.run(state, browser_smoke)
+          finally:
+              worker.close()
+          print("SMOKE=passed")
+          if "PLAYWRIGHT_BROWSERS_PATH" in os.environ:
+              root = pathlib.Path(os.environ["PLAYWRIGHT_BROWSERS_PATH"])
+              assert list(root.glob("chromium_headless_shell-*/INSTALLATION_COMPLETE")), "marker missing"
           PY
-      - name: Restore nikke sheet mapping
+  baseline:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pin Playwright for training only
         shell: bash
         run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          cp ".github/runtime/nikke_google_sheets_id.json" "$SETTINGS_DIR/google_sheets_id.json"
-      - name: Restore Google credentials file
+          python3 - <<'PY'
+          from pathlib import Path
+          requirements = Path("requirements.txt").read_bytes()
+          previous = b"playwright==1.41.2"
+          lines = requirements.splitlines(keepends=True)
+          matches = [i for i, line in enumerate(lines) if line.strip() == previous]
+          if len(matches) != 1:
+              raise SystemExit("Expected exactly one original Playwright requirement")
+          i = matches[0]
+          lines[i] = lines[i].replace(previous, b"playwright==1.65.3")
+          Path(".github/runtime/nikke_actions_requirements.txt").write_bytes(b"".join(lines))
+          PY
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: .github/runtime/nikke_actions_requirements.txt
+      - name: Restore Playwright Chromium
+        uses: actions/cache/restore@v4
+        id: chromium
+        with:
+          path: ~/.cache/ms-playwright
+          # Keep the browser cache separate whenever the training dependency pin changes.
+          key: blablalink-sync-playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/runtime/nikke_actions_requirements.txt') }}
+      - name: Install runtime
+        env:
+          CHROMIUM_CACHE_HIT: ${{ steps.chromium.outputs.cache-hit }}
+        run: |
+          python -m pip install -r .github/runtime/nikke_actions_requirements.txt
+          if [ "$CHROMIUM_CACHE_HIT" != "true" ]; then
+            # Training runs headlessly; keep its existing browser fallback.
+            python -m playwright install chromium --only-shell
+          fi
+      - name: Smoke the real runtime and inspect package versions
+        run: |
+          set -euo pipefail
+          python -m lib.cli.run_job --help >/dev/null
+          python - <<'PY'
+          from importlib.metadata import version
+          from lib.jobs.session_runtime import _OperationBrowser
+          import json, pathlib, os
+          packages = ("playwright", "gspread", "google-auth", "ttkbootstrap", "screeninfo", "pytest", "pytest-asyncio", "greenlet", "pillow", "requests", "urllib3")
+          versions = {pkg: version(pkg) for pkg in packages}
+          assert [versions[p] for p in packages[:3]] == ["1.65.3", "5.12.0", "2.23.4"]
+          print("VERSIONS=" + json.dumps(versions, sort_keys=True), flush=True)
+          state = {"cookies": [], "origins": []}
+          worker = _OperationBrowser()
+          async def browser_smoke(context):
+              page = await context.new_page()
+              await page.goto("data:text/html,<title>runtime-ok</title>")
+              assert await page.title() == "runtime-ok"
+          async def request_smoke(context):
+              assert context.request
+          try:
+              worker.run_request(state, request_smoke)
+              worker.run(state, browser_smoke)
+          finally:
+              worker.close()
+          print("SMOKE=passed")
+          if "PLAYWRIGHT_BROWSERS_PATH" in os.environ:
+              root = pathlib.Path(os.environ["PLAYWRIGHT_BROWSERS_PATH"])
+              assert list(root.glob("chromium_headless_shell-*/INSTALLATION_COMPLETE")), "marker missing"
+          PY
+  candidate:
+    needs: seed
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pin Playwright for training only
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          requirements = Path("requirements.txt").read_bytes()
+          previous = b"playwright==1.41.2"
+          lines = requirements.splitlines(keepends=True)
+          matches = [i for i, line in enumerate(lines) if line.strip() == previous]
+          if len(matches) != 1:
+              raise SystemExit("Expected exactly one original Playwright requirement")
+          i = matches[0]
+          lines[i] = lines[i].replace(previous, b"playwright==1.65.3")
+          Path(".github/runtime/nikke_actions_requirements.txt").write_bytes(b"".join(lines))
+          PY
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: "3.11"
+      - name: Identify runner image
+        id: runtime_image
+        shell: bash
+        run: echo "os=${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Restore ready-to-run training dependencies
+        uses: actions/cache/restore@v4
+        id: runtime
+        with:
+          path: |
+            ${{ runner.temp }}/blablalink-training-runtime/python
+            ${{ runner.temp }}/blablalink-training-runtime/chromium
+          key: blablalink-training-runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.runtime_image.outputs.os }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('.github/runtime/nikke_actions_requirements.txt', '.github/workflows/nikke_pipeline_run.yml') }}
+      - name: Prepare training runtime
         shell: bash
         env:
-          BLABLALINK_GOOGLE_CREDENTIALS_JSON: ${{ secrets.BLABLALINK_GOOGLE_CREDENTIALS_JSON }}
+          RUNTIME_CACHE_HIT: ${{ steps.runtime.outputs.cache-hit }}
         run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          printf '%s' "$BLABLALINK_GOOGLE_CREDENTIALS_JSON" > "$SETTINGS_DIR/service_account.json"
-      - name: Run Nikke pipeline
-        shell: bash
-        env:
-          BLABLALINK_DEFAULT_ACCOUNT: ${{ secrets.BLABLALINK_DEFAULT_ACCOUNT }}
-          BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
-          BLABLALINK_NIKKE_PHASE_LOG: "1"
-          BLABLALINK_NIKKE_PARALLEL_PROFILE: ${{ secrets.BLABLALINK_NIKKE_PARALLEL_PROFILE }}
-          VERIFY_PARALLEL_READ: ${{ inputs.verify_parallel_read }}
-          ACCOUNT: ${{ inputs.account }}
-          SCOPE: ${{ inputs.scope }}
-          MEMBER_ID: ${{ inputs.member_id }}
+          set -euo pipefail
+          runtime="$RUNNER_TEMP/blablalink-training-runtime"
+          export PYTHONPATH="$runtime/python"
+          export PLAYWRIGHT_BROWSERS_PATH="$runtime/chromium"
+          test "$RUNTIME_CACHE_HIT" = "true"
+          echo "runtime_cache_hit=$RUNTIME_CACHE_HIT"
+          if [ "$RUNTIME_CACHE_HIT" != "true" ] || \
+              ! python -c 'import gspread, playwright' || \
+              ! compgen -G "$PLAYWRIGHT_BROWSERS_PATH/chromium_headless_shell-*/INSTALLATION_COMPLETE" >/dev/null; then
+            python -m pip install --disable-pip-version-check --upgrade --target "$PYTHONPATH" -r .github/runtime/nikke_actions_requirements.txt
+            python -m playwright install chromium --only-shell
+          fi
+          printf 'PYTHONPATH=%s\nPLAYWRIGHT_BROWSERS_PATH=%s\n' "$PYTHONPATH" "$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
+      - name: Smoke the real runtime and inspect package versions
         run: |
-          if [ "$VERIFY_PARALLEL_READ" = "true" ]; then
-            if [ "$SCOPE" != "all" ] || [ -n "$ACCOUNT" ] || [ -n "$MEMBER_ID" ]; then
-              echo "Read-only parity verification requires all accounts and no overrides" >&2
-              exit 1
-            fi
-            python -m lib.jobs.nikke_parallel_read --verify
-            exit $?
-          fi
-          if [ -z "$SCOPE" ]; then SCOPE="all"; fi
-          if [ "$SCOPE" = "single" ] && [ -z "$ACCOUNT" ]; then ACCOUNT="$BLABLALINK_DEFAULT_ACCOUNT"; fi
-          if [ "$SCOPE" = "single" ] && [ -z "$ACCOUNT" ]; then
-            echo "Missing account" >&2
-            exit 1
-          fi
-          MEMBER_ARGS=()
-          if [ -n "$MEMBER_ID" ]; then MEMBER_ARGS+=(--member-id "$MEMBER_ID"); fi
-          python -m lib.cli.run_job nikke-pipeline --scope "$SCOPE" --account "$ACCOUNT" "${MEMBER_ARGS[@]}"
+          set -euo pipefail
+          python -m lib.cli.run_job --help >/dev/null
+          python - <<'PY'
+          from importlib.metadata import version
+          from lib.jobs.session_runtime import _OperationBrowser
+          import json, pathlib, os
+          packages = ("playwright", "gspread", "google-auth", "ttkbootstrap", "screeninfo", "pytest", "pytest-asyncio", "greenlet", "pillow", "requests", "urllib3")
+          versions = {pkg: version(pkg) for pkg in packages}
+          assert [versions[p] for p in packages[:3]] == ["1.65.3", "5.12.0", "2.23.4"]
+          print("VERSIONS=" + json.dumps(versions, sort_keys=True), flush=True)
+          state = {"cookies": [], "origins": []}
+          worker = _OperationBrowser()
+          async def browser_smoke(context):
+              page = await context.new_page()
+              await page.goto("data:text/html,<title>runtime-ok</title>")
+              assert await page.title() == "runtime-ok"
+          async def request_smoke(context):
+              assert context.request
+          try:
+              worker.run_request(state, request_smoke)
+              worker.run(state, browser_smoke)
+          finally:
+              worker.close()
+          print("SMOKE=passed")
+          if "PLAYWRIGHT_BROWSERS_PATH" in os.environ:
+              root = pathlib.Path(os.environ["PLAYWRIGHT_BROWSERS_PATH"])
+              assert list(root.glob("chromium_headless_shell-*/INSTALLATION_COMPLETE")), "marker missing"
+          PY
