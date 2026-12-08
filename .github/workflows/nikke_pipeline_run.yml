@@ -27,6 +27,11 @@ on:
         description: "Override account slug"
         required: false
         type: string
+      verify_parallel_read:
+        description: "Verify serial and parallel reading only; never upload or notify"
+        required: false
+        default: false
+        type: boolean
       member_id:
         description: "Optional BlaBla member ID; limits the upload to one member"
         required: false
@@ -115,10 +120,20 @@ jobs:
           BLABLALINK_DEFAULT_ACCOUNT: ${{ secrets.BLABLALINK_DEFAULT_ACCOUNT }}
           BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
           BLABLALINK_NIKKE_PHASE_LOG: "1"
+          BLABLALINK_NIKKE_PARALLEL_PROFILE: ${{ secrets.BLABLALINK_NIKKE_PARALLEL_PROFILE }}
+          VERIFY_PARALLEL_READ: ${{ inputs.verify_parallel_read }}
           ACCOUNT: ${{ inputs.account }}
           SCOPE: ${{ inputs.scope }}
           MEMBER_ID: ${{ inputs.member_id }}
         run: |
+          if [ "$VERIFY_PARALLEL_READ" = "true" ]; then
+            if [ "$SCOPE" != "all" ] || [ -n "$ACCOUNT" ] || [ -n "$MEMBER_ID" ]; then
+              echo "Read-only parity verification requires all accounts and no overrides" >&2
+              exit 1
+            fi
+            python -m lib.jobs.nikke_parallel_read --verify
+            exit $?
+          fi
           if [ -z "$SCOPE" ]; then SCOPE="all"; fi
           if [ "$SCOPE" = "single" ] && [ -z "$ACCOUNT" ]; then ACCOUNT="$BLABLALINK_DEFAULT_ACCOUNT"; fi
           if [ "$SCOPE" = "single" ] && [ -z "$ACCOUNT" ]; then

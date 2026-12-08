@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import functools
+from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 from ..api import (
@@ -75,6 +76,7 @@ async def _batch_download_with_ctx(
     function_id_targets: Dict[str, List[int | None]],
     healthcheck_snapshot: HealthcheckSnapshot,
     target_member_id: str | None = None,
+    output_dir: Path | None = None,
 ) -> Dict[str, Any]:
     with nikke_phase("lookup_download_account"):
         guild_id, _fetched_open_id, nikke_area_id = await fetch_union_info(ctx)
@@ -132,7 +134,9 @@ async def _batch_download_with_ctx(
             member_id = str(member.get("member_id", "") or "").strip()
             if not nickname or not member_id:
                 raise ValueError("聯盟成員名單缺少名稱或 Blabla ID，停止下載")
-            output_key = str(build_character_details_path(nickname)).casefold()
+            outfile = (build_character_details_path(nickname) if output_dir is None
+                       else build_character_details_path(nickname, output_dir))
+            output_key = str(outfile).casefold()
             if member_id in seen_ids or output_key in seen_paths:
                 raise ValueError("聯盟名單包含重複 ID 或資料檔名，停止下載")
             seen_ids.add(member_id)
@@ -169,6 +173,7 @@ async def _batch_download_with_ctx(
                     function_id_targets=function_id_targets,
                     user_character_lookup=user_character_lookup,
                     healthcheck_context=healthcheck_context,
+                    **({"output_dir": output_dir} if output_dir is not None else {}),
                 )
             except Exception as exc:  # noqa: BLE001
                 log_exc(exc)
@@ -177,7 +182,6 @@ async def _batch_download_with_ctx(
             if not is_downloaded:
                 failed_members.append({"nickname": nickname, "member_id": member_id, "message": "角色詳情下載失敗或不完整"})
                 continue
-            outfile = build_character_details_path(nickname)
             if not outfile.exists():
                 failed_members.append({"nickname": nickname, "member_id": member_id, "message": "下載完成後找不到資料檔"})
                 continue
@@ -201,8 +205,12 @@ def run_nikke_batch_download(
     function_id_targets: Dict[str, List[int | None]] | None = None,
     healthcheck_snapshot: HealthcheckSnapshot | None = None,
     target_member_id: str | None = None,
+    *,
+    output_dir: Path | None = None,
+    session_runner=None,
 ) -> JobResult:
     slug = resolve_account(account)
+    artifact_dir = output_dir if output_dir is not None else CHAR_DETAILS_DIR
     if not slug:
         return JobResult(ok=False, message="缺少帳號")
 
@@ -216,7 +224,7 @@ def run_nikke_batch_download(
             raise ValueError("下載詞條設定與共用健檢名單不同")
         result = run_coro_sync(
             functools.partial(
-                run_with_session_context,
+                session_runner or run_with_session_context,
                 state,
                 functools.partial(
                     _batch_download_with_ctx,
@@ -224,6 +232,7 @@ def run_nikke_batch_download(
                     function_id_targets=snapshot.function_id_targets,
                     healthcheck_snapshot=snapshot,
                     target_member_id=target_member_id,
+                    **({'output_dir': output_dir} if output_dir is not None else {}),
                 ),
             )
         )
@@ -238,7 +247,7 @@ def run_nikke_batch_download(
     skipped_members = result.get("skipped_members", [])
     failed_members = result.get("failed_members", [])
     skipped_count = len(skipped_members)
-    outputs = {"char_details_dir": str(CHAR_DETAILS_DIR), "guild_id": guild_id, "files": files,
+    outputs = {"char_details_dir": str(artifact_dir), "guild_id": guild_id, "files": files,
                "failed_members": failed_members, "skipped_members": skipped_members,
                "expected_members": result.get("expected_members", []), "is_upload_ready": False}
     stats = {"account": slug, "guild_id": guild_id, "ok_count": ok_count, "total_count": total_count,
@@ -252,7 +261,7 @@ def run_nikke_batch_download(
             ok=False,
             message="找不到聯盟資訊",
             stats={"account": slug, "ok_count": ok_count, "total_count": total_count},
-            outputs={"char_details_dir": str(CHAR_DETAILS_DIR), "files": files},
+            outputs={"char_details_dir": str(artifact_dir), "files": files},
         )
 
     if total_count <= 0:
@@ -260,7 +269,7 @@ def run_nikke_batch_download(
             ok=False,
             message="聯盟成員清單為空",
             stats={"account": slug, "guild_id": guild_id, "ok_count": ok_count, "total_count": total_count},
-            outputs={"char_details_dir": str(CHAR_DETAILS_DIR), "guild_id": guild_id, "files": files},
+            outputs={"char_details_dir": str(artifact_dir), "guild_id": guild_id, "files": files},
         )
 
     if len(files) != ok_count or len(outputs["expected_members"]) != ok_count:
@@ -283,7 +292,7 @@ def run_nikke_batch_download(
             ok=False,
             message="批次下載妮姬資料失敗",
             stats={"account": slug, "guild_id": guild_id, "ok_count": ok_count, "total_count": total_count},
-            outputs={"char_details_dir": str(CHAR_DETAILS_DIR), "guild_id": guild_id, "files": files},
+            outputs={"char_details_dir": str(artifact_dir), "guild_id": guild_id, "files": files},
         )
 
     return JobResult(

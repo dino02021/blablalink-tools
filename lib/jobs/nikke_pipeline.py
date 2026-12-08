@@ -6,6 +6,8 @@ from __future__ import annotations
 import base64
 import json
 import os
+from pathlib import Path
+import tempfile
 from typing import Any, Dict, List
 
 from ..data_store import load_union_account_map
@@ -13,6 +15,7 @@ from ..google_sheets.auth import reuse_gspread_client_for_operation
 from ..healthcheck_config import load_healthcheck_snapshot
 from .common import JobResult, resolve_account
 from .nikke_batch_download import run_nikke_batch_download
+from .nikke_parallel_read import PROFILE_ENV, ReadCooldown, parse_profile, prepare_parallel_reads
 from .nikke_timing import nikke_phase
 from .nikke_upload import resolve_character_sheet_target, run_nikke_upload
 
@@ -157,6 +160,12 @@ def run_nikke_pipeline(
     target_member_id: str | None = None,
 ) -> JobResult:
     with reuse_gspread_client_for_operation(), nikke_phase("complete_job"):
+        # Stage speculative data separately from legacy serial files and remove it
+        # after all writes/ACKs. One failure invalidates the entire speculative set.
+        profile = parse_profile(os.getenv(PROFILE_ENV, ""))
+        if profile is not None and str(scope or "").strip().lower() == "all" and not target_member_id:
+            with tempfile.TemporaryDirectory(prefix="nikke-read-prefetch-") as tmp:
+                return _run_nikke_pipeline(scope, account, target_member_id, Path(tmp), profile)
         return _run_nikke_pipeline(scope, account, target_member_id)
 
 
@@ -164,6 +173,8 @@ def _run_nikke_pipeline(
     scope: str,
     account: str | None,
     target_member_id: str | None,
+    staging: Path | None = None,
+    profile=None,
 ) -> JobResult:
     scope_text = str(scope or "single").strip().lower() or "single"
     if scope_text not in {"single", "all"}:
@@ -189,6 +200,14 @@ def _run_nikke_pipeline(
     except Exception as exc:
         return JobResult(ok=False, message=f"讀取共用健檢名單失敗: {exc}")
 
+    prefetched = None
+    if staging is not None:
+        try:
+            with nikke_phase("speculative_download"):
+                prefetched = prepare_parallel_reads(accounts, snapshot, staging, profile)
+        except ReadCooldown as exc:
+            return JobResult(ok=False, message=str(exc), outputs={"_summary_only": True})
+
     for account_index, slug in enumerate(accounts, start=1):
         download_kwargs = {
             "account": slug,
@@ -196,8 +215,12 @@ def _run_nikke_pipeline(
         }
         if str(target_member_id or "").strip():
             download_kwargs["target_member_id"] = str(target_member_id).strip()
-        with nikke_phase("download", account_index):
-            download_result = run_nikke_batch_download(**download_kwargs)
+        staged_directory = None
+        if prefetched is None:
+            with nikke_phase("download", account_index):
+                download_result = run_nikke_batch_download(**download_kwargs)
+        else:
+            download_result, staged_directory = prefetched[slug]
 
         if not download_result.ok and not download_result.outputs.get("is_upload_ready"):
             if download_result.outputs.get("skip_reason"):
@@ -243,6 +266,7 @@ def _run_nikke_pipeline(
             upload_result = run_nikke_upload(
                 account=slug, files=files, sheet_id=target_sheet_id, healthcheck_snapshot=snapshot,
                 expected_members=download_result.outputs.get("expected_members"),
+                **({"input_dir": staged_directory} if staged_directory is not None else {}),
             )
         account_ok_count = int(upload_result.stats.get("ok_count", 0) or 0)
         account_total_count = max(int(upload_result.stats.get("total_count", 0) or 0),

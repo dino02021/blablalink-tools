@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """封裝登入相關 API 呼叫。"""
 
 import base64
@@ -31,9 +31,9 @@ from .log import log_exc, log_msg
 from .utils import get_nested_value
 
 
-def build_character_details_path(nickname: str) -> Path:
+def build_character_details_path(nickname: str, output_dir: Path | None = None) -> Path:
     safe_name = str(nickname or "").strip()
-    return CHAR_DETAILS_DIR / f"{safe_name}_character_details.json"
+    return (output_dir if output_dir is not None else CHAR_DETAILS_DIR) / f"{safe_name}_character_details.json"
 
 
 def _prefer_non_empty(new_value: Any, old_value: Any) -> Any:
@@ -481,6 +481,8 @@ async def fetch_user_character_details(
     function_id_targets: Dict[str, List[int | None]] | None = None,
     user_character_lookup: Dict[str, Dict[str, Any]] | None = None,
     healthcheck_context: Dict[str, str] | None = None,
+    *,
+    output_dir: Path | None = None,
 ) -> bool:
     """
     取得角色詳細資訊並寫入暫存檔：
@@ -616,8 +618,11 @@ async def fetch_user_character_details(
             return False
 
         try:
-            CHAR_DETAILS_DIR.mkdir(parents=True, exist_ok=True)
-            outfile = build_character_details_path(nickname)
+            if output_dir is None:
+                outfile = build_character_details_path(nickname)
+            else:
+                outfile = build_character_details_path(nickname, output_dir)
+            outfile.parent.mkdir(parents=True, exist_ok=True)
             outfile.write_text(
                 json.dumps(
                     {
