@@ -52,6 +52,7 @@ from ...constants import (
 )
 from ...data_store import load_sheets
 from ...github_data_sync import read_cloud_data_json
+from ...jobs.union_raid_sheet_diff import build_raid_sheet_patch, read_raid_grid
 from ...utils import col_letter
 from ...utils import load_session, run_with_session_context
 from ...google_sheets.auth import get_gspread_client
@@ -594,15 +595,7 @@ def _upload_to_sheets(
     log_msg(
         f"union_upload mapping payload={len(items)} upload_unique={len(payload_by_name)} ordered={len(ordered_members)} slots={len(available_slots)} max={max_members}"
     )
-    if available_slots:
-        needed_rows = max(available_slots) + 1
-        if int(ws.row_count) < needed_rows:
-            log_msg(f"union_upload resize rows old={ws.row_count} new={needed_rows}")
-            ws.resize(rows=needed_rows)
-        ws.batch_update(
-            [{"range": f"A2:L{needed_rows}", "values": [[""] * 12 for _ in range(needed_rows - 1)]}],
-            value_input_option="RAW",
-        )
+    needed_rows = max(available_slots) + 1 if available_slots else 0
 
     ordered_with_rows: List[Tuple[int, str, Dict[str, Any]]] = []
     for idx, entry in enumerate(ordered_members):
@@ -670,12 +663,25 @@ def _upload_to_sheets(
                     _build_row_update(row_idx, cols["level_col"], ["\n".join(level_lines)])
                 )
 
-    if a_updates:
-        _apply_batch_updates(ws, a_updates)
-    _apply_row_heights(sh, ws, top_row_heights, image_row_heights)
-    _apply_batch_updates(ws, total_payload)
-    _apply_formula_updates(ws, image_payload)
-    _apply_damage_cells_with_color(sh, ws, damage_cells)
+    patch_applied = _apply_changed_raid_grid(
+        sh, ws, needed_rows, a_updates + total_payload, image_payload, damage_cells,
+        {**top_row_heights, **image_row_heights},
+    )
+    if not patch_applied:
+        if needed_rows:
+            if int(ws.row_count) < needed_rows:
+                log_msg(f"union_upload resize rows old={ws.row_count} new={needed_rows}")
+                ws.resize(rows=needed_rows)
+            ws.batch_update(
+                [{"range": f"A2:L{needed_rows}", "values": [[""] * 12 for _ in range(needed_rows - 1)]}],
+                value_input_option="RAW",
+            )
+        if a_updates:
+            _apply_batch_updates(ws, a_updates)
+        _apply_row_heights(sh, ws, top_row_heights, image_row_heights)
+        _apply_batch_updates(ws, total_payload)
+        _apply_formula_updates(ws, image_payload)
+        _apply_damage_cells_with_color(sh, ws, damage_cells)
     log_msg(
         "union_upload apply_updates "
         f"names={len(a_updates)} values={len(total_payload)} images={len(image_payload)} damage_cells={len(damage_cells)}"
@@ -706,6 +712,49 @@ def _upload_to_sheets(
     )
     log_msg(f"union_upload webapp members={len(web_members)} ok={web_ok} msg={web_msg}")
     return True, web_ok, web_msg
+
+
+def _apply_changed_raid_grid(sh, ws, last_row, raw_updates, formula_updates, damage_cells, row_heights):
+    if (
+        not last_row
+        or int(ws.row_count) < last_row
+        or os.getenv("BLABLALINK_RAID_DIFF_WRITES", "1") == "0"
+    ):
+        return False
+
+    # Read before touching the target. Missing data has the old fallback;
+    # never assume empty cells from a failed or malformed read.
+    try:
+        metadata = read_raid_grid(sh, ws, last_row)
+    except Exception as exc:  # noqa: BLE001
+        log_exc(exc)
+        return False
+    damage_updates = []
+    for cell in damage_cells:
+        text = str(cell.get("text", ""))
+        damage_updates.append((
+            (int(cell["row"]), int(cell["col"])),
+            text,
+            _build_damage_text_runs(text, cell.get("final_lines", [])),
+        ))
+    requests = build_raid_sheet_patch(
+        metadata, ws.id, last_row, raw_updates, formula_updates, damage_updates, row_heights
+    )
+    if requests is None:
+        return False
+    if requests:
+        try:
+            sh.batch_update({"requests": requests})
+        except gspread.exceptions.APIError as exc:
+            # BatchUpdate validates every request atomically. A 400 means
+            # none applied, so preserve compatibility through the old path.
+            if getattr(getattr(exc, "response", None), "status_code", None) == 400:
+                log_exc(exc)
+                return False
+            raise
+    log_msg(f"union_upload typed_diff requests={len(requests)}")
+    # Even when no worksheet data changed, the caller still runs WebApp.
+    return True
 
 
 def _calc_total_damage(item: Dict[str, Any]) -> int:
