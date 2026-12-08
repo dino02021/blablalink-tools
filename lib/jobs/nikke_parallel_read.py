@@ -92,15 +92,43 @@ class Gate:
             self.next_start.value = max(self.next_start.value, time.monotonic() + max(1.0, delay))
 
 
+_PROFILE_ENDPOINTS = {
+    "GetUserCharacters": "characters",
+    "GetUserCharacterDetails": "details",
+    "GetMyGuildInfo": "union",
+    "GetGuildMembers": "roster",
+}
+
+
+def _report_request_profile(result, account_index, stage):
+    profile = result.outputs.pop("_request_profile", None)
+    if not profile:
+        return
+    for endpoint, (count, gate_seconds, remote_seconds) in sorted(profile.items()):
+        log_msg(f"nikke_request stage={stage} account_index={account_index} endpoint={endpoint} "
+                f"count={count} gate_s={gate_seconds:.3f} network_s={remote_seconds:.3f}")
+
+
 class _ObservedRequests:
-    def __init__(self, original, gate, reasons):
+    def __init__(self, original, gate, reasons, profile=None):
         self.original = original
         self.gate = gate
         self.reasons = reasons
+        self.profile = profile
 
     async def post(self, url, **kwargs):
+        started = time.perf_counter() if self.profile is not None else 0
         await self.gate.acquire()
-        response = await self.original.post(url, **kwargs)
+        sent = time.perf_counter() if self.profile is not None else 0
+        try:
+            response = await self.original.post(url, **kwargs)
+        finally:
+            if self.profile is not None:
+                endpoint = _PROFILE_ENDPOINTS.get(url.rsplit("/", 1)[-1], "other")
+                counters = self.profile.setdefault(endpoint, [0, 0.0, 0.0])
+                counters[0] += 1
+                counters[1] += sent - started
+                counters[2] += time.perf_counter() - sent
         code = ""
         body = kwargs.get("data")
         if url.rsplit("/", 1)[-1] in {"GetUserCharacters", "GetUserCharacterDetails"} and isinstance(body, dict):
@@ -117,12 +145,13 @@ class _ObservedRequests:
 
 def _download_worker(account, snapshot, output_dir, gate):
     reasons = {}
+    profile = {} if os.getenv("BLABLALINK_NIKKE_PHASE_LOG") == "1" else None
 
     async def runner(state, handler):
         async def wrap(ctx):
             # Training download's session handler only uses the request API.
             class Context:
-                request = _ObservedRequests(ctx.request, gate, reasons)
+                request = _ObservedRequests(ctx.request, gate, reasons, profile)
             return await handler(Context())
         return await run_with_session_context(state, wrap)
 
@@ -135,6 +164,8 @@ def _download_worker(account, snapshot, output_dir, gate):
             output_dir=output_dir,
             session_runner=runner,
         )
+    if profile:
+        result.outputs["_request_profile"] = profile
     return result, reasons
 
 
@@ -258,6 +289,8 @@ def _gather(accounts, snapshot, parent, parallel, stage):
         if gate.temporary_errors.value and not throttled:
             # A serial fallback is allowed only after the observed cooldown.
             time.sleep(max(0.0, gate.next_start.value - time.monotonic()))
+    for index, (result, _) in enumerate(readings, 1):
+        _report_request_profile(result, index, stage)
     return readings, folders, time.perf_counter() - started, throttled
 
 
