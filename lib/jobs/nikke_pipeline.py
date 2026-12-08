@@ -266,7 +266,9 @@ def _run_nikke_pipeline(
             upload_result = run_nikke_upload(
                 account=slug, files=files, sheet_id=target_sheet_id, healthcheck_snapshot=snapshot,
                 expected_members=download_result.outputs.get("expected_members"),
-                **({"input_dir": staged_directory} if staged_directory is not None else {}),
+                **({"input_dir": staged_directory,
+                    "expected_roster": (guild_id, profile[guild_id]["roster_sha256"])}
+                   if staged_directory is not None else {}),
             )
         account_ok_count = int(upload_result.stats.get("ok_count", 0) or 0)
         account_total_count = max(int(upload_result.stats.get("total_count", 0) or 0),

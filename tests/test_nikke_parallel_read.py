@@ -158,3 +158,29 @@ def test_private_profile_bootstrap_requires_the_exact_historical_pair():
     parallel._expected_historical_pair('["Fixture B", "Fixture A"]', [(result, {})])
     with pytest.raises(ValueError):
         parallel._expected_historical_pair('["Wrong Person", "Fixture A"]', [(result, {})])
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_speculative_upload_rechecks_live_roster_before_accessing_sheet(monkeypatch, changed):
+    from lib.jobs import nikke_upload
+
+    async def fetch_info(_context):
+        return ("guild-a", "unused", "area")
+
+    async def fetch_members(_context, *, guild_id, nikke_area_id):
+        assert guild_id == "guild-a" and nikke_area_id == "area"
+        return "guild-a", [{"member_id": "changed" if changed else "original"}]
+
+    async def run_with_session(_state, handler):
+        return await handler(object())
+
+    monkeypatch.setattr(nikke_upload, "load_session", lambda _account: {"cookies": []})
+    monkeypatch.setattr(nikke_upload, "fetch_union_info", fetch_info)
+    monkeypatch.setattr(nikke_upload, "fetch_guild_members", fetch_members)
+    monkeypatch.setattr(nikke_upload, "run_with_session_context", run_with_session)
+    monkeypatch.setattr(nikke_upload, "resolve_character_sheet_target", lambda *_args, **_kwargs: ("sheet", "Fixture"))
+    roster = ("guild-a", parallel._id_hash({"original"}))
+    if not changed:
+        assert nikke_upload.resolve_character_sheet_for_account("A", expected_roster=roster) == ("guild-a", "sheet", "Fixture")
+    else:
+        result = nikke_upload.run_nikke_upload("A", expected_roster=roster)
+        assert not result.ok and "名單已變更" in result.message

@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-from ..api import fetch_union_info
+from ..api import fetch_guild_members, fetch_union_info
 from ..constants import CHAR_DETAILS_DIR, CHAR_DETAILS_TYPE
 from ..data_store import load_sheets
 from ..healthcheck_config import (
@@ -71,7 +71,10 @@ def resolve_character_sheet_target(union_id: str, sheet_id: str | None = None) -
     return resolved_sheet_id, resolved_sheet_name
 
 
-def resolve_character_sheet_for_account(account: str | None, sheet_id: str | None = None) -> Tuple[str, str, str]:
+def resolve_character_sheet_for_account(
+    account: str | None, sheet_id: str | None = None,
+    *, expected_roster: tuple[str, str] | None = None,
+) -> Tuple[str, str, str]:
     slug = resolve_account(account)
     if not slug:
         raise ValueError("缺少帳號")
@@ -80,9 +83,24 @@ def resolve_character_sheet_for_account(account: str | None, sheet_id: str | Non
     if not state:
         raise ValueError("找不到登入 Session")
 
+    async def resolve_with_roster(ctx):
+        from .nikke_parallel_read import _id_hash
+
+        info = await fetch_union_info(ctx)
+        union_id, _identity, area = info
+        expected_guild, expected_fingerprint = expected_roster
+        if str(union_id or "").strip() != expected_guild or not area:
+            raise ValueError("聯盟識別已變更，停止使用先讀資料")
+        checked_guild, members = await fetch_guild_members(ctx, guild_id=expected_guild, nikke_area_id=str(area))
+        identities = {str(row.get("member_id") or "").strip() for row in members if isinstance(row, dict)}
+        if (str(checked_guild or "").strip() != expected_guild or "" in identities
+                or len(identities) != len(members) or _id_hash(identities) != expected_fingerprint):
+            raise ValueError("聯盟成員名單已變更，停止使用先讀資料")
+        return info
+
     try:
         union_id, _intl_open_id, _nikke_area_id = run_coro_sync(
-            functools.partial(run_with_session_context, state, fetch_union_info)
+            functools.partial(run_with_session_context, state, resolve_with_roster if expected_roster else fetch_union_info)
         )
     except Exception as exc:  # noqa: BLE001
         raise ValueError(str(exc)) from exc
@@ -110,10 +128,15 @@ def run_nikke_upload(
     sheet_id: str | None = None,
     healthcheck_snapshot: HealthcheckSnapshot | None = None,
     expected_members: List[Dict[str, Any]] | None = None,
+    *,
+    expected_roster: tuple[str, str] | None = None,
 ) -> JobResult:
     try:
         with nikke_phase("validate_upload_target"):
-            union_id, target_sheet_id, target_sheet_name = resolve_character_sheet_for_account(account, sheet_id=sheet_id)
+            union_id, target_sheet_id, target_sheet_name = resolve_character_sheet_for_account(
+                account, sheet_id=sheet_id,
+                **({"expected_roster": expected_roster} if expected_roster is not None else {}),
+            )
     except ValueError as exc:
         return JobResult(ok=False, message=str(exc))
 
