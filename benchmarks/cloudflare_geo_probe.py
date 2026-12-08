@@ -16,6 +16,10 @@ import urllib.request
 BASE = ["npx","--yes","wrangler@4.82.2"]
 SAFE_URL = r"https://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev"
 WORKER = Path(__file__).with_name("edge_probe.mjs").read_bytes()
+import tomllib
+SCHEDULER_CONFIG = Path(__file__).resolve().parents[1] / "cloudflare-scheduler" / "wrangler.toml"
+AUTHORIZED_ACCOUNT = tomllib.loads(SCHEDULER_CONFIG.read_text(encoding="utf-8-sig"))["account_id"]
+assert re.fullmatch(r"[a-f0-9]{32}", AUTHORIZED_ACCOUNT)
 token = secrets.token_hex(32)
 runid = os.environ["GITHUB_RUN_ID"]
 attempt = os.environ["GITHUB_RUN_ATTEMPT"]
@@ -50,7 +54,7 @@ with tempfile.TemporaryDirectory(prefix="blabla-anonymous-geo-") as storage:
         folder.mkdir()
         (folder/"edge_probe.mjs").write_bytes(WORKER)
         (folder/"wrangler.json").write_text(json.dumps({
-          "name":name,"main":"edge_probe.mjs","compatibility_date":"2026-12-01",
+          "name":name,"account_id":AUTHORIZED_ACCOUNT,"main":"edge_probe.mjs","compatibility_date":"2026-12-01",
           "workers_dev":True,"preview_urls":False,"placement":{"region":region},
           "observability":{"enabled":False},
           "vars":{"PROBE_DIGEST":hashlib.sha256(token.encode()).hexdigest(),"EXPIRES_MS":str(int((time.time()+8*60)*1000))},
