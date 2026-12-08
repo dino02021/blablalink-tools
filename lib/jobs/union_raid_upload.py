@@ -196,6 +196,7 @@ def run_union_raid_upload(
         log_exc(exc)
         return JobResult(ok=False, message=f"載入 union upload 模組失敗: {exc}")
 
+    raid_plan_receipt: Dict[str, str] = {}
     try:
         _guild_id, fetched_members = run_raid_request(
             state,
@@ -206,7 +207,9 @@ def run_union_raid_upload(
         if not guild_members:
             return JobResult(ok=False, message="抓不到公會成員資料")
 
-        sheet_ok, web_ok, web_msg = _upload_to_sheets(target_sheet_id, month_text, items, guild_members)
+        sheet_ok, web_ok, web_msg = _upload_to_sheets(
+            target_sheet_id, month_text, items, guild_members, raid_plan_receipt=raid_plan_receipt
+        )
     except Exception as exc:  # noqa: BLE001
         log_exc(exc)
         return JobResult(ok=False, message=str(exc))
@@ -241,6 +244,8 @@ def run_union_raid_upload(
             outputs=outputs,
         )
 
+    if raid_plan_receipt:
+        outputs["raid_plan_receipt"] = raid_plan_receipt
     return JobResult(
         ok=True,
         message="聯盟突襲資料上傳成功",

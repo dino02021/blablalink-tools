@@ -32,7 +32,7 @@ on:
           - single
           - all
       account:
-        description: "Override account slug"
+        description: "Override account slug or use union:<id> for single scope"
         required: false
         type: string
       month:
@@ -53,13 +53,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
+      - name: Restore Playwright Chromium
+        uses: actions/cache@v4
+        id: chromium
+        with:
+          path: ~/.cache/ms-playwright
+          key: blablalink-sync-playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements.txt') }}
       - name: Install runtime
         run: |
-          sudo apt-get update
-          sudo apt-get install -y python3-tk
-          python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
-          python -m playwright install chromium
+          if [ "${{ steps.chromium.outputs.cache-hit }}" != "true" ]; then
+            python -m playwright install chromium
+          fi
       - name: Prepare runtime directories
         shell: bash
         run: |
@@ -95,6 +101,11 @@ jobs:
 
           path = Path(os.environ["SETTINGS_DIR"]) / "union_account_map.json"
           path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+          for item in data if isinstance(data, list) else []:
+              slug = str(item.get("username") or "").strip() if isinstance(item, dict) else ""
+              if slug:
+                  escaped = slug.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  print(f"::add-mask::{escaped}")
           PY
       - name: Run union raid download
         if: ${{ inputs.mode == 'download' }}
@@ -102,8 +113,11 @@ jobs:
         env:
           BLABLALINK_DEFAULT_ACCOUNT: ${{ secrets.BLABLALINK_DEFAULT_ACCOUNT }}
           BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
+          RAID_SCOPE: ${{ inputs.scope }}
+          RAID_ACCOUNT: ${{ inputs.account }}
+          BLABLALINK_RAID_TIMINGS: "1"
         run: |
-          python -m lib.cli.run_job union-raid-pipeline --mode download --scope "${{ inputs.scope }}" --account "${{ inputs.account }}"
+          python -m lib.cli.run_job union-raid-pipeline --mode download --scope "$RAID_SCOPE" --account "$RAID_ACCOUNT"
       - name: Restore Google credentials file
         if: ${{ inputs.mode == 'full' }}
         shell: bash
@@ -125,5 +139,9 @@ jobs:
           BLABLALINK_DEFAULT_ACCOUNT: ${{ secrets.BLABLALINK_DEFAULT_ACCOUNT }}
           BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
           BLABLALINK_STRICT_UNION_WEBAPP: "1"
+          RAID_SCOPE: ${{ inputs.scope }}
+          RAID_ACCOUNT: ${{ inputs.account }}
+          RAID_MONTH: ${{ inputs.month }}
+          BLABLALINK_RAID_TIMINGS: "1"
         run: |
-          python -m lib.cli.run_job union-raid-pipeline --mode full --scope "${{ inputs.scope }}" --account "${{ inputs.account }}" --month "${{ inputs.month }}"
+          python -m lib.cli.run_job union-raid-pipeline --mode full --scope "$RAID_SCOPE" --account "$RAID_ACCOUNT" --month "$RAID_MONTH"

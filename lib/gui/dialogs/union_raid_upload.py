@@ -474,6 +474,8 @@ def _upload_to_sheets(
     month: str,
     items: List[Dict[str, Any]],
     guild_members: Optional[List[Dict[str, Any]]] = None,
+    *,
+    raid_plan_receipt: Optional[Dict[str, str]] = None,
 ) -> Tuple[bool, bool, str]:
     if not sheet_id or not month:
         log_msg(f"union_upload invalid_args sheet_id={sheet_id} month={month}")
@@ -700,6 +702,7 @@ def _upload_to_sheets(
         web_members,
         damage_sheet_id=sheet_id,
         union_id=notify_union_id,
+        raid_plan_receipt=raid_plan_receipt,
     )
     log_msg(f"union_upload webapp members={len(web_members)} ok={web_ok} msg={web_msg}")
     return True, web_ok, web_msg
@@ -1389,6 +1392,7 @@ def _notify_union_web_app(
     *,
     damage_sheet_id: str = "",
     union_id: str = "",
+    raid_plan_receipt: Optional[Dict[str, str]] = None,
 ) -> Tuple[bool, str]:
     if not UNION_WEB_APP_URL:
         return False, "?芾身摰?UNION_WEB_APP_URL"
@@ -1435,6 +1439,22 @@ def _notify_union_web_app(
                         pass
                 if updated and total_cells == 0:
                     return False, "WebApp 無更新任何格子"
+                result = parsed.get("raid_plan_result")
+                # On the current Apps Script route this is the awaited result
+                # of the same planner as the separate GET action. Older,
+                # partial, and ambiguous responses do not prove a write.
+                if (
+                    raid_plan_receipt is not None
+                    and parsed.get("ok") is True
+                    and parsed.get("month") == payload["month"]
+                    and type(parsed.get("member_count")) is int
+                    and parsed["member_count"] == len(payload["members"])
+                    and isinstance(result, str)
+                    and re.fullmatch(r"ok: wrote [1-9][0-9]* raid plan rows", result)
+                ):
+                    raid_plan_receipt.update(
+                        {"sheet_id": payload["spreadsheet_id"], "month": payload["month"], "result": result}
+                    )
             return True, body_text[:300]
         return False, f"HTTP {resp.status_code} {body_text[:300]}"
     except Exception as exc:  # noqa: BLE001
