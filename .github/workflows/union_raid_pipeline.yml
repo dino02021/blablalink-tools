@@ -66,6 +66,14 @@ jobs:
           if [ "${{ steps.chromium.outputs.cache-hit }}" != "true" ]; then
             python -m playwright install chromium
           fi
+      - name: Verify Tk is available for the Sheets upload module
+        if: ${{ inputs.mode == 'full' }}
+        run: |
+          if ! python -c "import tkinter"; then
+            sudo apt-get update
+            sudo apt-get install -y python3-tk
+            python -c "import tkinter"
+          fi
       - name: Prepare runtime directories
         shell: bash
         run: |
