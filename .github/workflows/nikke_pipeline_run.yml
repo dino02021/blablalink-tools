@@ -44,13 +44,22 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
+      - name: Restore Playwright Chromium
+        uses: actions/cache@v4
+        id: chromium
+        with:
+          path: ~/.cache/ms-playwright
+          # Reuse the dependency-keyed runtime already warmed by upload sync.
+          key: blablalink-sync-playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements.txt') }}
       - name: Install runtime
+        env:
+          CHROMIUM_CACHE_HIT: ${{ steps.chromium.outputs.cache-hit }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y python3-tk
-          python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
-          python -m playwright install chromium
+          if [ "$CHROMIUM_CACHE_HIT" != "true" ]; then
+            python -m playwright install chromium
+          fi
       - name: Prepare runtime directories
         shell: bash
         run: |
@@ -105,10 +114,11 @@ jobs:
         env:
           BLABLALINK_DEFAULT_ACCOUNT: ${{ secrets.BLABLALINK_DEFAULT_ACCOUNT }}
           BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
+          BLABLALINK_NIKKE_PHASE_LOG: "1"
+          ACCOUNT: ${{ inputs.account }}
+          SCOPE: ${{ inputs.scope }}
+          MEMBER_ID: ${{ inputs.member_id }}
         run: |
-          ACCOUNT="${{ inputs.account }}"
-          SCOPE="${{ inputs.scope }}"
-          MEMBER_ID="${{ inputs.member_id }}"
           if [ -z "$SCOPE" ]; then SCOPE="all"; fi
           if [ "$SCOPE" = "single" ] && [ -z "$ACCOUNT" ]; then ACCOUNT="$BLABLALINK_DEFAULT_ACCOUNT"; fi
           if [ "$SCOPE" = "single" ] && [ -z "$ACCOUNT" ]; then

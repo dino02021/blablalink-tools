@@ -9,9 +9,11 @@ import os
 from typing import Any, Dict, List
 
 from ..data_store import load_union_account_map
+from ..google_sheets.auth import reuse_gspread_client_for_operation
 from ..healthcheck_config import load_healthcheck_snapshot
 from .common import JobResult, resolve_account
 from .nikke_batch_download import run_nikke_batch_download
+from .nikke_timing import nikke_phase
 from .nikke_upload import resolve_character_sheet_target, run_nikke_upload
 
 
@@ -154,6 +156,15 @@ def run_nikke_pipeline(
     account: str | None = None,
     target_member_id: str | None = None,
 ) -> JobResult:
+    with reuse_gspread_client_for_operation(), nikke_phase("complete_job"):
+        return _run_nikke_pipeline(scope, account, target_member_id)
+
+
+def _run_nikke_pipeline(
+    scope: str,
+    account: str | None,
+    target_member_id: str | None,
+) -> JobResult:
     scope_text = str(scope or "single").strip().lower() or "single"
     if scope_text not in {"single", "all"}:
         return JobResult(ok=False, message=f"Unsupported scope: {scope}")
@@ -173,18 +184,20 @@ def run_nikke_pipeline(
     upload_ok_count = 0
     upload_total_count = 0
     try:
-        snapshot = load_healthcheck_snapshot()
+        with nikke_phase("source_configuration"):
+            snapshot = load_healthcheck_snapshot()
     except Exception as exc:
         return JobResult(ok=False, message=f"讀取共用健檢名單失敗: {exc}")
 
-    for slug in accounts:
+    for account_index, slug in enumerate(accounts, start=1):
         download_kwargs = {
             "account": slug,
             "healthcheck_snapshot": snapshot,
         }
         if str(target_member_id or "").strip():
             download_kwargs["target_member_id"] = str(target_member_id).strip()
-        download_result = run_nikke_batch_download(**download_kwargs)
+        with nikke_phase("download", account_index):
+            download_result = run_nikke_batch_download(**download_kwargs)
 
         if not download_result.ok and not download_result.outputs.get("is_upload_ready"):
             if download_result.outputs.get("skip_reason"):
@@ -226,8 +239,11 @@ def run_nikke_pipeline(
                 "failed_members": download_result.outputs.get("failed_members", []),
             })
 
-        upload_result = run_nikke_upload(account=slug, files=files, sheet_id=target_sheet_id, healthcheck_snapshot=snapshot,
-                                         expected_members=download_result.outputs.get("expected_members"))
+        with nikke_phase("upload", account_index):
+            upload_result = run_nikke_upload(
+                account=slug, files=files, sheet_id=target_sheet_id, healthcheck_snapshot=snapshot,
+                expected_members=download_result.outputs.get("expected_members"),
+            )
         account_ok_count = int(upload_result.stats.get("ok_count", 0) or 0)
         account_total_count = max(int(upload_result.stats.get("total_count", 0) or 0),
                                   int(download_result.stats.get("total_count", 0) or 0))
