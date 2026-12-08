@@ -145,6 +145,16 @@ def _download_worker(account, snapshot, output_dir, gate):
             finally:
                 close_start = time.perf_counter()
         try:
+            if os.getenv("NIKKE_TRACE_REQUEST_ONLY") == "1":
+                from types import SimpleNamespace
+                from playwright.async_api import async_playwright
+
+                async with async_playwright() as pw:
+                    request = await pw.request.new_context(storage_state=state)
+                    try:
+                        return await wrap(SimpleNamespace(request=request))
+                    finally:
+                        await request.dispose()
             return await run_with_session_context(state, wrap)
         finally:
             if close_start is not None:
