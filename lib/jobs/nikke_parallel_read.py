@@ -320,7 +320,8 @@ if __name__ == "__main__":
     parser.add_argument("--save-local-profile", type=Path)
     args = parser.parse_args()
     try:
-        verify_parallel_read(args.save_local_profile)
+        with patch.object(project_log, "log", lambda _line: None):
+            verify_parallel_read(args.save_local_profile)
     except Exception as exc:
         # No credential, guild, member, file ID or private observations in CI logs.
         print(f"nikke_read_only parity=false category={type(exc).__name__}", flush=True)
