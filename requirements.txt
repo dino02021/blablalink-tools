@@ -1,5 +1,5 @@
 # 核心爬蟲與自動化
-playwright==1.41.2
+playwright==1.65.3
 
 # Google Sheets
 gspread==5.12.0
