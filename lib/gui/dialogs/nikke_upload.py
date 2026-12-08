@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import re
 import threading
 from typing import Any, Dict, List, Tuple, Optional
 
@@ -701,10 +703,21 @@ def _notify_web_app_batch(
     if not WEB_APP_URL:
         raise RuntimeError("Web App URL 未設定，無法更新紅標")
     payload = {"spreadsheet_id": target_spreadsheet_id, "items": items, "kind": kind}
+    profile = kind == "training" and os.getenv("BLABLALINK_NIKKE_PHASE_LOG") == "1"
+    if profile:
+        payload["include_training_timings"] = True
     try:
         status, body = notify_web_app(WEB_APP_URL, payload)
         range_count = sum(len(item.get("ranges", [])) for item in items if isinstance(item, dict))
-        response_summary = " ".join(str(body or "").split())[:300]
+        response_summary = " ".join(str(body or "").split())
+        if profile:
+            normal, _, timing = response_summary.rpartition(" timings_ms=")
+            keys = ("lock", "context", "preload", "redflag", "score", "flush", "visibility", "report", "total")
+            pattern = ",".join(rf"{key}:\d{{1,8}}" for key in keys)
+            if re.fullmatch(pattern, timing):
+                log_msg(f"training_webapp_timing_ms {timing}")
+                response_summary = normal
+        response_summary = response_summary[:300]
         log_msg(
             f"web app notification completed: status={status} kind={kind} "
             f"sheets={len(items)} ranges={range_count} response={response_summary}"

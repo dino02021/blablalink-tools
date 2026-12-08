@@ -128,3 +128,27 @@ def test_notify_web_app_batch_rejects_missing_url(monkeypatch):
             [{"sheet_name": "角色練度_電擊", "ranges": ["B3:B3"]}],
             spreadsheet_id="sheet-1",
         )
+
+
+def test_notify_web_app_batch_profiles_training_without_changing_saved_receipt(monkeypatch):
+    monkeypatch.setenv("BLABLALINK_NIKKE_PHASE_LOG", "1")
+    monkeypatch.setattr(upload_helpers, "WEB_APP_URL", "https://example.test/exec")
+    logs, calls = [], []
+    summary = "ok route=training items=1 processed=1 failed=0"
+    timing = "lock:1,context:2,preload:3,redflag:4,score:5,flush:6,visibility:7,report:8,total:40"
+
+    def fake_notify(url, payload):
+        calls.append(payload)
+        return 200, summary + " timings_ms=" + timing
+
+    monkeypatch.setattr(upload_helpers, "log_msg", logs.append)
+    monkeypatch.setattr(upload_helpers, "notify_web_app", fake_notify)
+    items = [{"sheet_name": "fixture", "ranges": ["B3"]}]
+    upload_helpers._notify_web_app_batch(items, spreadsheet_id="sheet-1")
+    assert calls[0]["include_training_timings"] is True
+    assert logs[0] == "training_webapp_timing_ms " + timing
+    assert logs[1].endswith("response=" + summary)
+
+    upload_helpers._notify_web_app_batch(items, kind="change_visibility", spreadsheet_id="sheet-1")
+    assert "include_training_timings" not in calls[1]
+    assert len(logs) == 3
