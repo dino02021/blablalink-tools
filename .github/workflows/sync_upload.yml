@@ -32,6 +32,7 @@ jobs:
   upload_sync:
     runs-on: ubuntu-latest
     env:
+      BLABLALINK_SYNC_DIRECT_REQUEST: ${{ inputs.scope == 'all' && '1' || '0' }}
       BLABLALINK_CLOUD_DATA_REPO: dino02021/BlaBlaLinkTool-data
       BLABLALINK_CLOUD_DATA_BRANCH: main
       BLABLALINK_CLOUD_DATA_TOKEN: ${{ secrets.BLABLALINK_CLOUD_DATA_TOKEN }}
@@ -42,7 +43,7 @@ jobs:
           python-version: "3.11"
           cache: pip
       - name: Restore Playwright Chromium
-        if: inputs.scope != 'all'
+        if: env.BLABLALINK_SYNC_DIRECT_REQUEST != '1'
         uses: actions/cache@v4
         id: chromium
         with:
@@ -51,7 +52,7 @@ jobs:
       - name: Install runtime
         run: |
           python -m pip install -r requirements.txt
-          if [ "${{ inputs.scope }}" != "all" ] && [ "${{ steps.chromium.outputs.cache-hit }}" != "true" ]; then
+          if [ "$BLABLALINK_SYNC_DIRECT_REQUEST" != "1" ] && [ "${{ steps.chromium.outputs.cache-hit }}" != "true" ]; then
             python -m playwright install chromium
           fi
       - name: Prepare runtime directories
