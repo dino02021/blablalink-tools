@@ -1,171 +1,47 @@
 name: union_raid_pipeline
-
 on:
   workflow_dispatch:
     inputs:
       scheduler_source:
-        description: "Optional scheduler source"
-        required: false
-        type: string
-      scheduler_job_name:
-        description: "Optional scheduler job name"
-        required: false
-        type: string
-      scheduler_fire_time:
-        description: "Optional scheduler fire time"
-        required: false
-        type: string
-      mode:
-        description: "Run mode"
         required: true
-        type: choice
-        default: download
-        options:
-          - download
-          - full
-      scope:
-        description: "Account scope"
-        required: true
-        type: choice
-        default: single
-        options:
-          - single
-          - all
-      account:
-        description: "Override account slug or use union:<id> for single scope"
-        required: false
         type: string
-      month:
-        description: "Month text for upload, e.g. 2026/04"
-        required: false
-        type: string
-
+permissions:
+  contents: read
 jobs:
-  download_union_raid:
-    if: ${{ inputs.mode == 'download' || inputs.mode == 'full' }}
+  raid_december_overlap_readonly:
+    if: github.ref_name == 'bench/raid-artifact-hosted-readonly' && inputs.scheduler_source == 'raid-artifact-hosted-readonly'
     runs-on: ubuntu-latest
-    env:
-      BLABLALINK_CLOUD_DATA_REPO: dino02021/BlaBlaLinkTool-data
-      BLABLALINK_CLOUD_DATA_BRANCH: main
-      BLABLALINK_CLOUD_DATA_TOKEN: ${{ secrets.BLABLALINK_CLOUD_DATA_TOKEN }}
+    timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
-      - name: Pin Playwright for raid only
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          requirements = Path("requirements.txt").read_bytes()
-          previous = b"playwright==1.41.2"
-          lines = requirements.splitlines(keepends=True)
-          matches = [i for i, line in enumerate(lines) if line.strip() == previous]
-          if len(matches) != 1:
-              raise SystemExit("Expected exactly one original Playwright requirement")
-          i = matches[0]
-          lines[i] = lines[i].replace(previous, b"playwright==1.65.3")
-          Path(".github/runtime/raid_actions_requirements.txt").write_bytes(b"".join(lines))
-          PY
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: '3.11'
           cache: pip
-          cache-dependency-path: .github/runtime/raid_actions_requirements.txt
-      - name: Restore Playwright Chromium
-        uses: actions/cache@v4
+      - uses: actions/cache@v4
         id: chromium
         with:
           path: ~/.cache/ms-playwright
-          key: blablalink-sync-playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/runtime/raid_actions_requirements.txt') }}
-      - name: Install runtime
+          key: blablalink-raid-readonly-playwright-ab-v1-${{ runner.os }}-${{ runner.arch }}
+      - name: Install pinned production Playwright
+        env:
+          CHROMIUM_CACHE_HIT: ${{ steps.chromium.outputs.cache-hit }}
         run: |
-          python -m pip install -r .github/runtime/raid_actions_requirements.txt
-          if [ "${{ steps.chromium.outputs.cache-hit }}" != "true" ]; then
-            python -m playwright install chromium
-          fi
-      - name: Verify Tk is available for the Sheets upload module
-        if: ${{ inputs.mode == 'full' }}
-        run: |
-          if ! python -c "import tkinter"; then
-            sudo apt-get update
-            sudo apt-get install -y python3-tk
-            python -c "import tkinter"
-          fi
-      - name: Prepare runtime directories
-        shell: bash
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          mkdir -p "$SETTINGS_DIR"
-      - name: Restore session file
-        shell: bash
+          sed 's/^playwright==1\.41\.2$/playwright==1.65.3/' requirements.txt > "$RUNNER_TEMP/raid-requirements.txt"
+          grep -qx 'playwright==1.65.3' "$RUNNER_TEMP/raid-requirements.txt"
+          python -m pip install --quiet -r "$RUNNER_TEMP/raid-requirements.txt"
+          if [ "$CHROMIUM_CACHE_HIT" != 'true' ]; then python -m playwright install chromium; fi
+      - name: Compare serial and overlapping authenticated reads
         env:
           BLABLALINK_SESSIONS_JSON: ${{ secrets.BLABLALINK_SESSIONS_JSON }}
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          printf '%s' "$BLABLALINK_SESSIONS_JSON" > "$SETTINGS_DIR/sessions.json"
-      - name: Restore union account map
-        shell: bash
-        env:
           BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
         run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          SETTINGS_DIR="$SETTINGS_DIR" python - <<'PY'
-          import base64
-          import json
-          import os
-          from pathlib import Path
-
-          raw = os.environ.get("BLABLALINK_UNION_ACCOUNT_MAP_JSON", "").strip()
-          if not raw:
-              raise SystemExit("Missing BLABLALINK_UNION_ACCOUNT_MAP_JSON")
-
-          try:
-              data = json.loads(raw)
-          except Exception:
-              data = json.loads(base64.b64decode(raw.encode("utf-8"), validate=True).decode("utf-8"))
-
-          path = Path(os.environ["SETTINGS_DIR"]) / "union_account_map.json"
-          path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-          for item in data if isinstance(data, list) else []:
-              slug = str(item.get("username") or "").strip() if isinstance(item, dict) else ""
-              if slug:
-                  escaped = slug.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-                  print(f"::add-mask::{escaped}")
-          PY
-      - name: Run union raid download
-        if: ${{ inputs.mode == 'download' }}
-        shell: bash
-        env:
-          BLABLALINK_DEFAULT_ACCOUNT: ${{ secrets.BLABLALINK_DEFAULT_ACCOUNT }}
-          BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
-          RAID_SCOPE: ${{ inputs.scope }}
-          RAID_ACCOUNT: ${{ inputs.account }}
-          BLABLALINK_RAID_TIMINGS: "1"
-        run: |
-          python -m lib.cli.run_job union-raid-pipeline --mode download --scope "$RAID_SCOPE" --account "$RAID_ACCOUNT"
-      - name: Restore Google credentials file
-        if: ${{ inputs.mode == 'full' }}
-        shell: bash
-        env:
-          BLABLALINK_GOOGLE_CREDENTIALS_JSON: ${{ secrets.BLABLALINK_GOOGLE_CREDENTIALS_JSON }}
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          printf '%s' "$BLABLALINK_GOOGLE_CREDENTIALS_JSON" > "$SETTINGS_DIR/service_account.json"
-      - name: Restore union sheet mapping
-        if: ${{ inputs.mode == 'full' }}
-        shell: bash
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          cp ".github/runtime/union_google_sheets_id.json" "$SETTINGS_DIR/google_sheets_id.json"
-      - name: Run union raid full pipeline
-        if: ${{ inputs.mode == 'full' }}
-        shell: bash
-        env:
-          BLABLALINK_DEFAULT_ACCOUNT: ${{ secrets.BLABLALINK_DEFAULT_ACCOUNT }}
-          BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
-          BLABLALINK_STRICT_UNION_WEBAPP: "1"
-          RAID_SCOPE: ${{ inputs.scope }}
-          RAID_ACCOUNT: ${{ inputs.account }}
-          RAID_MONTH: ${{ inputs.month }}
-          BLABLALINK_RAID_TIMINGS: "1"
-        run: |
-          python -m lib.cli.run_job union-raid-pipeline --mode full --scope "$RAID_SCOPE" --account "$RAID_ACCOUNT" --month "$RAID_MONTH"
+          umask 077
+          SETTINGS="$HOME/Documents/BlablalinkToolSettings"
+          mkdir -p "$SETTINGS"
+          trap 'rm -f "$SETTINGS/sessions.json"' EXIT
+          printf '%s' "$BLABLALINK_SESSIONS_JSON" > "$SETTINGS/sessions.json"
+          export PYTHONPATH="$GITHUB_WORKSPACE"
+          python .github/runtime/benchmark_raid_artifact.py
