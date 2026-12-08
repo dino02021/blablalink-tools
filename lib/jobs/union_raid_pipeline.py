@@ -6,6 +6,10 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
+import sys
+from contextlib import contextmanager
+from time import perf_counter
 from typing import Any, Dict, List
 
 from ..constants import UNION_WEB_APP_URL
@@ -14,6 +18,8 @@ from ..log import log_exc
 from .common import JobResult, resolve_account
 from .nikke_upload import resolve_character_sheet_target
 from .union_raid_download import run_union_raid_download
+from .union_raid_session import reuse_raid_browser
+from ..google_sheets.auth import reuse_gspread_client_for_operation
 from .union_raid_upload import resolve_latest_union_upload_month, run_union_raid_upload
 
 
@@ -68,6 +74,20 @@ def _load_union_account_map_from_env() -> List[Dict[str, str]]:
 def _resolve_accounts(scope: str, account: str | None) -> List[str]:
     scope_text = str(scope or "single").strip().lower() or "single"
     if scope_text == "single":
+        requested = str(account or "").strip()
+        # A verified union identifier is safe to put in a public Actions
+        # dispatch, unlike the real login name stored in the private map.
+        if requested.startswith("union:"):
+            union_id = requested[len("union:"):]
+            if not re.fullmatch(r"[0-9]+", union_id):
+                return []
+            matches = {
+                str(item.get("username", "") or "").strip()
+                for item in _load_union_account_map_from_env()
+                if str(item.get("union_id", "") or "").strip() == union_id
+            }
+            matches.discard("")
+            return list(matches) if len(matches) == 1 else []
         slug = resolve_account(account)
         return [slug] if slug else []
 
@@ -218,7 +238,35 @@ def run_raid_plan_web_app(sheet_id: str) -> JobResult:
     )
 
 
+@contextmanager
+def _raid_timing(account_index: int, phase: str):
+    if os.getenv("BLABLALINK_RAID_TIMINGS") != "1":
+        yield
+        return
+    started = perf_counter()
+    try:
+        yield
+    finally:
+        # Deliberately omit account IDs, session data, payloads and endpoints.
+        print(f"raid timing account_index={account_index} phase={phase} elapsed_s={perf_counter() - started:.3f}",
+              file=sys.stderr, flush=True)
+
+
 def run_union_raid_pipeline(
+    mode: str = "download",
+    scope: str = "single",
+    account: str | None = None,
+    month: str | None = None,
+    season_id: str | None = None,
+) -> JobResult:
+    # The GUI already uses these scopes. The CLI can likewise keep Chromium
+    # and the Sheets transport warm without sharing authenticated Playwright
+    # contexts, worksheet snapshots or moving any writes between accounts.
+    with reuse_raid_browser(), reuse_gspread_client_for_operation():
+        return _run_union_raid_pipeline(mode, scope, account, month, season_id)
+
+
+def _run_union_raid_pipeline(
     mode: str = "download",
     scope: str = "single",
     account: str | None = None,
@@ -246,7 +294,7 @@ def run_union_raid_pipeline(
     union_summaries: List[Dict[str, Any]] = []
     ok_count = 0
 
-    for slug in accounts:
+    for account_index, slug in enumerate(accounts, start=1):
         meta = _resolve_account_union_meta(slug)
         entry: Dict[str, Any] = {
             "account": slug,
@@ -257,7 +305,8 @@ def run_union_raid_pipeline(
             "ok": False,
         }
 
-        download_result = run_union_raid_download(account=slug, season_id=requested_season_id or None)
+        with _raid_timing(account_index, "download"):
+            download_result = run_union_raid_download(account=slug, season_id=requested_season_id or None)
         entry["download"] = _serialize_result(download_result)
         entry["message"] = download_result.message
         if not entry["union_id"]:
@@ -294,7 +343,8 @@ def run_union_raid_pipeline(
         month_value = requested_month
         if not month_value:
             try:
-                month_value = resolve_latest_union_upload_month(data_path=data_path)
+                with _raid_timing(account_index, "resolve_month"):
+                    month_value = resolve_latest_union_upload_month(data_path=data_path)
             except Exception as exc:  # noqa: BLE001
                 entry["message"] = str(exc)
                 entry["resolved_month"] = ""
@@ -310,11 +360,12 @@ def run_union_raid_pipeline(
                 results.append(entry)
                 continue
 
-        upload_result = run_union_raid_upload(
-            account=slug,
-            month=month_value,
-            data_path=data_path,
-        )
+        with _raid_timing(account_index, "upload"):
+            upload_result = run_union_raid_upload(
+                account=slug,
+                month=month_value,
+                data_path=data_path,
+            )
         entry["resolved_month"] = month_value
         entry["upload"] = _serialize_result(upload_result)
         entry["message"] = upload_result.message
@@ -323,7 +374,30 @@ def run_union_raid_pipeline(
             entry["union_id"] = str(upload_result.outputs.get("union_id", "") or "").strip()
 
         if upload_result.ok and _is_union_upload_complete(upload_result):
-            plan_result = run_raid_plan_web_app(_resolve_raid_plan_sheet_id(upload_result))
+            plan_sheet_id = _resolve_raid_plan_sheet_id(upload_result)
+            receipt = upload_result.outputs.get("raid_plan_receipt")
+            receipt_message = receipt.get("result") if isinstance(receipt, dict) else None
+            if (
+                plan_sheet_id
+                and isinstance(receipt, dict)
+                and receipt.get("sheet_id") == plan_sheet_id
+                and receipt.get("month") == month_value
+                and isinstance(receipt_message, str)
+                and re.fullmatch(r"ok: wrote [1-9][0-9]* raid plan rows", receipt_message)
+            ):
+                # Preserve the previous GET success shape, but do not rewrite
+                # an already completed plan for this exact destination.
+                plan_result = JobResult(
+                    ok=True,
+                    message=receipt_message,
+                    outputs={"sheet_id": plan_sheet_id, "web_app_response": receipt_message},
+                )
+                if os.getenv("BLABLALINK_RAID_TIMINGS") == "1":
+                    print(f"raid timing account_index={account_index} phase=plan_reused elapsed_s=0.000",
+                          file=sys.stderr, flush=True)
+            else:
+                with _raid_timing(account_index, "plan"):
+                    plan_result = run_raid_plan_web_app(plan_sheet_id)
             entry["raid_plan"] = _serialize_result(plan_result)
             if plan_result.ok:
                 entry["message"] = f"{upload_result.message}; 排刀完成: {plan_result.message}"
