@@ -87,18 +87,21 @@ jobs:
           echo "CACHE_HIT=$CACHE_HIT"
           smoke() {
             python - <<'PYSMOKE'
-          import asyncio, json
-          from lib.jobs.session_runtime import PlaywrightSessionRuntime
-          from playwright.async_api import async_playwright
-          async def main():
-              async with async_playwright() as pw:
-                  browser = await pw.chromium.launch(headless=True)
-                  page = await browser.new_page()
-                  await page.goto("data:text/html,<title>runtime-ok</title>")
-                  assert await page.title() == "runtime-ok"
-                  await browser.close()
-              print("HEADLESS_SMOKE=passed")
-          asyncio.run(main())
+          from lib.jobs.session_runtime import _OperationBrowser
+          worker = _OperationBrowser()
+          state = {"cookies": [], "origins": []}
+          async def browser_smoke(context):
+              page = await context.new_page()
+              await page.goto("data:text/html,<title>runtime-ok</title>")
+              assert await page.title() == "runtime-ok"
+          async def request_smoke(context):
+              assert context.request
+          try:
+              worker.run_request(state, request_smoke)
+              worker.run(state, browser_smoke)
+          finally:
+              worker.close()
+          print("HEADLESS_SMOKE=passed")
           PYSMOKE
           }
           if [ "$CACHE_HIT" = "true" ]; then
