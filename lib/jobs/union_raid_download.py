@@ -5,39 +5,32 @@ from __future__ import annotations
 
 import functools
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Tuple
 
 from ..api import (
     fetch_union_info,
     fetch_union_raid_data_detail,
     fetch_union_raid_data_of_guild_season_detail,
 )
-from ..constants import UNION_RAID_TEMP_FILE
-from ..log import log_exc
 from ..utils import load_session, run_with_session_context
 from .common import JobResult, resolve_account, run_coro_sync
 from .union_raid_session import run_raid_request
 
 
-def _find_latest_union_raid_file() -> Optional[Path]:
-    base = UNION_RAID_TEMP_FILE.parent
-    if not base.exists():
-        return None
-    candidates = sorted(
-        base.glob(f"{UNION_RAID_TEMP_FILE.stem}_*{UNION_RAID_TEMP_FILE.suffix}"),
-        key=lambda item: item.stat().st_mtime,
-        reverse=True,
-    )
-    return candidates[0] if candidates else None
-
-
-async def _download_union_detail_async(ctx, season_id: str | None = None) -> Tuple[bool, Dict[str, Any]]:
+async def _download_union_detail_async(
+    ctx, season_id: str | None = None, *, artifacts: list[Path] | None = None,
+    expected_union_id: str = "",
+) -> Tuple[bool, Dict[str, Any]]:
     union_id, intl_open_id, nikke_area_id = await fetch_union_info(ctx)
     detail: Dict[str, Any] = {
         "union_id": str(union_id or "").strip(),
         "nikke_area_id": str(nikke_area_id or "").strip(),
         "season_id": str(season_id or "").strip(),
     }
+    if expected_union_id and detail["union_id"] != expected_union_id:
+        detail["message"] = "登入帳號的聯盟與設定不符，未下載資料"
+        return False, detail
+    sink = {"artifacts": artifacts} if artifacts is not None else {}
     target_season_id = str(season_id or "").strip()
     if target_season_id:
         if not (union_id and nikke_area_id):
@@ -48,7 +41,7 @@ async def _download_union_detail_async(ctx, season_id: str | None = None) -> Tup
                 missing.append("nikke_area_id")
             detail["message"] = f"缺少聯盟資訊: {', '.join(missing)}"
             return False, detail
-        ok, message = await fetch_union_raid_data_of_guild_season_detail(ctx, nikke_area_id, union_id, target_season_id)
+        ok, message = await fetch_union_raid_data_of_guild_season_detail(ctx, nikke_area_id, union_id, target_season_id, **sink)
         if message:
             detail["message"] = message
         return ok, detail
@@ -62,7 +55,7 @@ async def _download_union_detail_async(ctx, season_id: str | None = None) -> Tup
             missing.append("nikke_area_id")
         detail["message"] = f"缺少聯盟資訊: {', '.join(missing)}"
         return False, detail
-    ok, message = await fetch_union_raid_data_detail(ctx, union_id, intl_open_id, nikke_area_id)
+    ok, message = await fetch_union_raid_data_detail(ctx, union_id, intl_open_id, nikke_area_id, **sink)
     if message:
         detail["message"] = message
     return ok, detail
@@ -73,7 +66,9 @@ async def _download_union_async(ctx, season_id: str | None = None) -> bool:
     return ok
 
 
-def run_union_raid_download(account: str | None = None, season_id: str | None = None) -> JobResult:
+def run_union_raid_download(
+    account: str | None = None, season_id: str | None = None, *, expected_union_id: str = "",
+) -> JobResult:
     slug = resolve_account(account)
     if not slug:
         return JobResult(ok=False, message="找不到指定帳號")
@@ -82,17 +77,17 @@ def run_union_raid_download(account: str | None = None, season_id: str | None = 
     if not state:
         return JobResult(ok=False, message="找不到 Session")
 
-    before_path = _find_latest_union_raid_file()
+    artifacts: list[Path] = []
     try:
-        handler = functools.partial(_download_union_detail_async, season_id=season_id)
+        guard = {"expected_union_id": expected_union_id} if expected_union_id else {}
+        handler = functools.partial(_download_union_detail_async, season_id=season_id, artifacts=artifacts, **guard)
         download_result = run_raid_request(
             state,
             handler,
             fallback=lambda: run_coro_sync(functools.partial(run_with_session_context, state, handler)),
         )
-    except Exception as exc:  # noqa: BLE001
-        log_exc(exc)
-        return JobResult(ok=False, message=str(exc))
+    except Exception:  # noqa: BLE001
+        return JobResult(ok=False, message="聯盟突襲下載未完成")
 
     if isinstance(download_result, tuple) and len(download_result) == 2:
         ok = bool(download_result[0])
@@ -105,11 +100,9 @@ def run_union_raid_download(account: str | None = None, season_id: str | None = 
         message = str(detail.get("message", "") or "").strip() or "下載聯盟突襲資料失敗"
         return JobResult(ok=False, message=f"下載聯盟突襲資料失敗: {message}", outputs=detail)
 
-    latest_path = _find_latest_union_raid_file()
-    outputs = dict(detail)
-    if latest_path:
-        outputs["data_path"] = str(latest_path)
-        outputs["created_new_file"] = str(latest_path) != str(before_path) if before_path else True
+    if len(artifacts) != 1 or not artifacts[0].is_file():
+        return JobResult(ok=False, message="聯盟突襲下載未建立此帳號的資料檔", outputs=detail)
+    outputs = {**detail, "data_path": str(artifacts[0]), "created_new_file": True}
 
     return JobResult(
         ok=True,

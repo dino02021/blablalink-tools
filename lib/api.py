@@ -3,6 +3,8 @@
 
 import base64
 import json
+import re
+from uuid import uuid4
 from pathlib import Path
 from typing import Optional, Tuple, List, Dict, Any
 from datetime import datetime
@@ -217,45 +219,37 @@ def _build_union_raid_output(data: dict, union_id: str) -> dict | None:
 
 
 def _describe_union_raid_payload(data: Any) -> str:
-    if not isinstance(data, dict):
-        return "API 回傳格式不是 JSON object"
-
-    parts: List[str] = []
-    for key in ("code", "ret", "status"):
-        value = data.get(key)
-        if value not in (None, ""):
-            parts.append(f"{key}={value}")
-    for key in ("msg", "message", "error"):
-        value = data.get(key)
-        if value not in (None, ""):
-            parts.append(f"{key}={value}")
-
-    data_field = data.get("data")
-    if not isinstance(data_field, dict):
-        parts.append("data 欄位缺失或格式錯誤")
-        return "API 回傳資料無法轉換為聯盟突襲資料: " + ", ".join(parts)
-
-    participate = data_field.get("participate_data")
-    if participate == []:
-        parts.append("participate_data 為空")
-    elif not isinstance(participate, list):
-        parts.append("participate_data 欄位缺失或格式錯誤")
-    else:
-        parts.append("participate_data 沒有可用出刀紀錄")
-
-    return "API 回傳資料無法轉換為聯盟突襲資料: " + ", ".join(parts)
+    # The response may contain account IDs and raw attack rows. Only report
+    # the shape of the failure, never interpolate the server's raw text.
+    detail = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(detail, dict):
+        return "聯盟突襲 API 的 data 欄位缺失或格式錯誤"
+    rows = detail.get("participate_data")
+    if not isinstance(rows, list):
+        return "聯盟突襲 API 的 participate_data 欄位缺失或格式錯誤"
+    if not rows:
+        return "聯盟突襲 API 沒有回傳出刀紀錄"
+    return "聯盟突襲 API 沒有可用的出刀紀錄"
 
 
-def _write_union_raid_output(wrapped: dict, union_id: str) -> bool:
+def _write_union_raid_output(wrapped: dict, union_id: str) -> Path | None:
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", str(union_id)):
+        return None
     ts = datetime.now().strftime("%Y%m%d%H%M%S")
-    out_path = UNION_RAID_TEMP_FILE.parent / f"{UNION_RAID_TEMP_FILE.stem}_{union_id}_{ts}{UNION_RAID_TEMP_FILE.suffix}"
+    name = f"{UNION_RAID_TEMP_FILE.stem}_{union_id}_{ts}_{uuid4().hex}"
+    out_path = UNION_RAID_TEMP_FILE.with_name(name + UNION_RAID_TEMP_FILE.suffix)
+    staged = out_path.with_suffix(".part")
     try:
-        UNION_RAID_TEMP_FILE.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(wrapped, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception as exc:  # noqa: BLE001
-        log_exc(exc)
-        return False
-    return True
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        staged.write_text(json.dumps(wrapped, ensure_ascii=False, indent=2), encoding="utf-8")
+        staged.replace(out_path)
+    except (OSError, TypeError, ValueError):
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    return out_path
 
 
 async def _fetch_and_store_union_raid_data(
@@ -273,29 +267,25 @@ async def _fetch_and_store_union_raid_data_detail(
     url: str,
     payload: dict[str, Any],
     union_id: str,
+    *,
+    artifacts: list[Path] | None = None,
 ) -> Tuple[bool, str]:
     resp = await req.post(url, data=payload)
     if resp.status != 200:
-        body_text = ""
-        try:
-            body_text = (await resp.text()).strip()
-        except Exception:
-            body_text = ""
-        detail = f"API HTTP {resp.status}"
-        if body_text:
-            detail = f"{detail}: {body_text[:300]}"
-        return False, detail
+        return False, f"API HTTP {resp.status}"
     try:
         data = await resp.json()
-    except Exception as exc:  # noqa: BLE001
-        log_exc(exc)
-        return False, f"API JSON 解析失敗: {exc}"
+    except Exception:
+        return False, "聯盟突襲 API 回傳的 JSON 無法解析"
 
     wrapped = _build_union_raid_output(data, union_id)
     if not wrapped:
         return False, _describe_union_raid_payload(data)
-    if not _write_union_raid_output(wrapped, union_id):
+    artifact = _write_union_raid_output(wrapped, union_id)
+    if not artifact:
         return False, "寫入聯盟突襲暫存檔失敗"
+    if artifacts is not None:
+        artifacts.append(artifact)
     return True, ""
 
 
@@ -331,6 +321,8 @@ async def fetch_union_raid_data_detail(
     union_id: str,
     intl_open_id: str,
     nikke_area_id: str,
+    *,
+    artifacts: list[Path] | None = None,
 ) -> Tuple[bool, str]:
     try:
         req = context.request
@@ -339,10 +331,9 @@ async def fetch_union_raid_data_detail(
             "intl_open_id": intl_open_id,
             "nikke_area_id": nikke_area_id,
         }
-        return await _fetch_and_store_union_raid_data_detail(req, UNION_RAID_URL, payload, union_id)
-    except Exception as exc:  # noqa: BLE001
-        log_exc(exc)
-        return False, str(exc)
+        return await _fetch_and_store_union_raid_data_detail(req, UNION_RAID_URL, payload, union_id, artifacts=artifacts)
+    except Exception:  # noqa: BLE001
+        return False, "聯盟突襲 API 請求失敗"
 
 
 async def fetch_union_raid_data_of_guild_season(
@@ -370,6 +361,8 @@ async def fetch_union_raid_data_of_guild_season_detail(
     area_id: str,
     guild_id: str,
     season_id: str,
+    *,
+    artifacts: list[Path] | None = None,
 ) -> Tuple[bool, str]:
     try:
         req = context.request
@@ -378,10 +371,9 @@ async def fetch_union_raid_data_of_guild_season_detail(
             "guild_id": guild_id,
             "season_id": f"10000{str(season_id or '').strip()}",
         }
-        return await _fetch_and_store_union_raid_data_detail(req, UNION_RAID_SEASON_URL, payload, guild_id)
-    except Exception as exc:  # noqa: BLE001
-        log_exc(exc)
-        return False, str(exc)
+        return await _fetch_and_store_union_raid_data_detail(req, UNION_RAID_SEASON_URL, payload, guild_id, artifacts=artifacts)
+    except Exception:  # noqa: BLE001
+        return False, "聯盟突襲 API 請求失敗"
 
 
 async def fetch_role_info(context: BrowserContext) -> Tuple[Optional[str], Optional[str]]:

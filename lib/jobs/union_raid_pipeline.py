@@ -8,7 +8,8 @@ import json
 import os
 import re
 import sys
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from time import perf_counter
 from typing import Any, Dict, List
 
@@ -262,11 +263,27 @@ def run_union_raid_pipeline(
     # The GUI already uses these scopes. The CLI can likewise keep Chromium
     # and the Sheets transport warm without sharing authenticated Playwright
     # contexts, worksheet snapshots or moving any writes between accounts.
-    with reuse_raid_browser(), reuse_gspread_client_for_operation():
-        return _run_union_raid_pipeline(mode, scope, account, month, season_id)
+    with reuse_raid_browser(), reuse_gspread_client_for_operation(), ExitStack() as downloads:
+        return _run_union_raid_pipeline(downloads, mode, scope, account, month, season_id)
+
+
+def _timed_raid_download(index: int, slug: str, season_id: str, expected_union: str) -> JobResult:
+    with _raid_timing(index, "download"):
+        try:
+            guard = {"expected_union_id": expected_union} if expected_union else {}
+            return run_union_raid_download(account=slug, season_id=season_id or None, **guard)
+        except Exception:  # noqa: BLE001
+            return JobResult(ok=False, message="聯盟突襲下載未完成")
+
+
+def _isolated_raid_download(index: int, slug: str, season_id: str, expected_union: str) -> JobResult:
+    # Playwright event loops and browser lifetimes must not cross workers.
+    with reuse_raid_browser():
+        return _timed_raid_download(index, slug, season_id, expected_union)
 
 
 def _run_union_raid_pipeline(
+    downloads: ExitStack,
     mode: str = "download",
     scope: str = "single",
     account: str | None = None,
@@ -294,8 +311,26 @@ def _run_union_raid_pipeline(
     union_summaries: List[Dict[str, Any]] = []
     ok_count = 0
 
+    metadata = {slug: _resolve_account_union_meta(slug) for slug in accounts}
+    expected_unions = {meta.get("union_id", "") for meta in metadata.values()}
+    parallel = (
+        os.getenv("BLABLALINK_RAID_PARALLEL_DOWNLOADS") == "1"
+        and scope_text == "all"
+        and not requested_season_id
+        and len(accounts) == 2
+        and len(expected_unions) == 2
+        and "" not in expected_unions
+    )
+    futures = {}
+    if parallel:
+        executor = downloads.enter_context(ThreadPoolExecutor(max_workers=2, thread_name_prefix="raid-read"))
+        futures = {
+            slug: executor.submit(_isolated_raid_download, index, slug, requested_season_id, metadata[slug]["union_id"])
+            for index, slug in enumerate(accounts, start=1)
+        }
+
     for account_index, slug in enumerate(accounts, start=1):
-        meta = _resolve_account_union_meta(slug)
+        meta = metadata[slug]
         entry: Dict[str, Any] = {
             "account": slug,
             "mode": mode_text,
@@ -305,8 +340,18 @@ def _run_union_raid_pipeline(
             "ok": False,
         }
 
-        with _raid_timing(account_index, "download"):
-            download_result = run_union_raid_download(account=slug, season_id=requested_season_id or None)
+        download_result = (
+            futures[slug].result() if parallel
+            else _timed_raid_download(account_index, slug, requested_season_id, entry["union_id"])
+        )
+        if download_result.ok:
+            actual_union = str(download_result.outputs.get("union_id") or "").strip()
+            expected_union = entry["union_id"]
+            artifact = str(download_result.outputs.get("data_path") or "").strip()
+            if not artifact:
+                download_result = JobResult(ok=False, message="缺少此帳號的聯盟突襲資料檔")
+            elif expected_union and expected_union != actual_union:
+                download_result = JobResult(ok=False, message="下載的聯盟資料與帳號對應的聯盟不符")
         entry["download"] = _serialize_result(download_result)
         entry["message"] = download_result.message
         if not entry["union_id"]:
@@ -339,7 +384,7 @@ def _run_union_raid_pipeline(
             results.append(entry)
             continue
 
-        data_path = str(download_result.outputs.get("data_path", "")).strip() or None
+        data_path = str(download_result.outputs["data_path"]).strip()
         month_value = requested_month
         if not month_value:
             try:

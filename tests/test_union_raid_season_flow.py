@@ -35,11 +35,21 @@ def test_download_union_async_switches_by_season(monkeypatch):
     ]
 
 
-def test_run_union_raid_download_reports_season(monkeypatch):
+def test_run_union_raid_download_reports_season(monkeypatch, tmp_path):
     monkeypatch.setattr(union_raid_download, "resolve_account", lambda account: "tester")
     monkeypatch.setattr(union_raid_download, "load_session", lambda slug: {"slug": slug})
-    monkeypatch.setattr(union_raid_download, "_find_latest_union_raid_file", lambda: None)
-    monkeypatch.setattr(union_raid_download, "run_coro_sync", lambda fn: True)
+    path = tmp_path / "download.json"
+    path.write_text("{}", encoding="utf-8")
+
+    async def fake_download(_ctx, *, season_id, artifacts):
+        artifacts.append(path)
+        return True, {"season_id": season_id}
+
+    monkeypatch.setattr(union_raid_download, "_download_union_detail_async", fake_download)
+    monkeypatch.setattr(
+        union_raid_download, "run_raid_request",
+        lambda _state, handler, **_kw: common.run_coro_sync(lambda: handler(None)),
+    )
 
     result = union_raid_download.run_union_raid_download(account="tester", season_id="12")
 
@@ -50,7 +60,6 @@ def test_run_union_raid_download_reports_season(monkeypatch):
 def test_run_union_raid_download_reports_failure_detail(monkeypatch):
     monkeypatch.setattr(union_raid_download, "resolve_account", lambda account: "tester")
     monkeypatch.setattr(union_raid_download, "load_session", lambda slug: {"slug": slug})
-    monkeypatch.setattr(union_raid_download, "_find_latest_union_raid_file", lambda: None)
     monkeypatch.setattr(
         union_raid_download,
         "run_coro_sync",
@@ -69,7 +78,7 @@ def test_union_raid_pipeline_passes_season_id(monkeypatch):
 
     monkeypatch.setattr(union_raid_pipeline, "_resolve_accounts", lambda scope, account: ["tester"])
 
-    def fake_download(account=None, season_id=None):
+    def fake_download(account=None, season_id=None, **_kwargs):
         captured.append((account, season_id))
         return common.JobResult(ok=True, message="ok", outputs={"data_path": "tmp.json"})
 
@@ -241,7 +250,7 @@ def test_start_union_raid_update_passes_season(monkeypatch):
 def test_cli_union_raid_download_accepts_season(monkeypatch, capsys):
     captured = {}
 
-    def fake_download(account=None, season_id=None):
+    def fake_download(account=None, season_id=None, **_kwargs):
         captured["args"] = (account, season_id)
         return common.JobResult(ok=True, message="ok")
 
@@ -294,7 +303,7 @@ def test_union_raid_pipeline_outputs_concise_failure_summary(monkeypatch):
         lambda union_id: ("sheet-id", "月下") if union_id == "3097" else ("sheet-id", "星詠"),
     )
 
-    def fake_download(account=None, season_id=None):
+    def fake_download(account=None, season_id=None, **_kwargs):
         if account == "moon":
             return common.JobResult(
                 ok=False,
