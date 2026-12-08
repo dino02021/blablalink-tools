@@ -1,6 +1,11 @@
 name: nikke_pipeline
 on:
   workflow_dispatch:
+    inputs:
+      warm_only:
+        description: Test restored warm application startup only
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -42,4 +47,5 @@ jobs:
           python -m lib.cli.run_job nikke-pipeline --help >/dev/null
           python benchmarks/training_runtime_smoke.py
       - name: Benchmark full versus lean from same wheel cache
+        if: ${{ !inputs.warm_only }}
         run: python benchmarks/training_runtime_install_ab.py
