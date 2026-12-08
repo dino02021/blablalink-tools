@@ -1,145 +1,28 @@
-name: nikke_pipeline
-
+name: BlaBlaLink anonymous geo comparison
 on:
   workflow_dispatch:
     inputs:
-      scheduler_source:
-        description: "Optional scheduler source"
-        required: false
-        type: string
-      scheduler_job_name:
-        description: "Optional scheduler job name"
-        required: false
-        type: string
-      scheduler_fire_time:
-        description: "Optional scheduler fire time"
-        required: false
-        type: string
       scope:
-        description: "Account scope"
-        required: true
-        type: choice
+        description: "Read-only"
+        type: string
         default: all
-        options:
-          - single
-          - all
-      account:
-        description: "Override account slug"
-        required: false
-        type: string
       verify_parallel_read:
-        description: "Verify serial and parallel reading only; never upload or notify"
-        required: false
-        default: false
+        description: "Required diagnostic guard"
         type: boolean
-      member_id:
-        description: "Optional BlaBla member ID; limits the upload to one member"
-        required: false
-        type: string
-
+        default: true
+permissions:
+  contents: read
 jobs:
-  nikke_batch_pipeline:
+  anonymous_geo:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'dino02021/blablalink-tools' && github.ref_name == 'perf/nikke-anonymous-geo-20261208' && inputs.verify_parallel_read
     runs-on: ubuntu-latest
-    env:
-      BLABLALINK_CLOUD_DATA_REPO: dino02021/BlaBlaLinkTool-data
-      BLABLALINK_CLOUD_DATA_BRANCH: main
-      BLABLALINK_CLOUD_DATA_TOKEN: ${{ secrets.BLABLALINK_CLOUD_DATA_TOKEN }}
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-node@v4
         with:
-          python-version: "3.11"
-          cache: pip
-      - name: Restore Playwright Chromium
-        uses: actions/cache@v4
-        id: chromium
-        with:
-          path: ~/.cache/ms-playwright
-          # Reuse the dependency-keyed runtime already warmed by upload sync.
-          key: blablalink-sync-playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements.txt') }}
-      - name: Install runtime
+          node-version: '22'
+      - name: Compare fixed anonymous endpoint from GitHub and two Cloudflare placements
         env:
-          CHROMIUM_CACHE_HIT: ${{ steps.chromium.outputs.cache-hit }}
-        run: |
-          python -m pip install -r requirements.txt
-          if [ "$CHROMIUM_CACHE_HIT" != "true" ]; then
-            python -m playwright install chromium
-          fi
-      - name: Prepare runtime directories
-        shell: bash
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          mkdir -p "$SETTINGS_DIR"
-      - name: Restore session file
-        shell: bash
-        env:
-          BLABLALINK_SESSIONS_JSON: ${{ secrets.BLABLALINK_SESSIONS_JSON }}
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          printf '%s' "$BLABLALINK_SESSIONS_JSON" > "$SETTINGS_DIR/sessions.json"
-      - name: Restore union account map
-        if: ${{ inputs.scope == 'all' }}
-        shell: bash
-        env:
-          BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          SETTINGS_DIR="$SETTINGS_DIR" python - <<'PY'
-          import base64
-          import json
-          import os
-          from pathlib import Path
-
-          raw = os.environ.get("BLABLALINK_UNION_ACCOUNT_MAP_JSON", "").strip()
-          if not raw:
-              raise SystemExit("Missing BLABLALINK_UNION_ACCOUNT_MAP_JSON")
-
-          try:
-              data = json.loads(raw)
-          except Exception:
-              data = json.loads(base64.b64decode(raw.encode("utf-8"), validate=True).decode("utf-8"))
-
-          path = Path(os.environ["SETTINGS_DIR"]) / "union_account_map.json"
-          path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-          PY
-      - name: Restore nikke sheet mapping
-        shell: bash
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          cp ".github/runtime/nikke_google_sheets_id.json" "$SETTINGS_DIR/google_sheets_id.json"
-      - name: Restore Google credentials file
-        shell: bash
-        env:
-          BLABLALINK_GOOGLE_CREDENTIALS_JSON: ${{ secrets.BLABLALINK_GOOGLE_CREDENTIALS_JSON }}
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          printf '%s' "$BLABLALINK_GOOGLE_CREDENTIALS_JSON" > "$SETTINGS_DIR/service_account.json"
-      - name: Run Nikke pipeline
-        shell: bash
-        env:
-          BLABLALINK_DEFAULT_ACCOUNT: ${{ secrets.BLABLALINK_DEFAULT_ACCOUNT }}
-          BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
-          BLABLALINK_NIKKE_PHASE_LOG: "1"
-          BLABLALINK_NIKKE_PARALLEL_PROFILE: ${{ secrets.BLABLALINK_NIKKE_PARALLEL_PROFILE }}
-          VERIFY_PARALLEL_READ: ${{ inputs.verify_parallel_read }}
-          ACCOUNT: ${{ inputs.account }}
-          SCOPE: ${{ inputs.scope }}
-          MEMBER_ID: ${{ inputs.member_id }}
-        run: |
-          if [ "$VERIFY_PARALLEL_READ" = "true" ]; then
-            if [ "$SCOPE" != "all" ] || [ -n "$ACCOUNT" ] || [ -n "$MEMBER_ID" ]; then
-              echo "Read-only parity verification requires all accounts and no overrides" >&2
-              exit 1
-            fi
-            python -m lib.jobs.nikke_parallel_read --verify
-            exit $?
-          fi
-          if [ -z "$SCOPE" ]; then SCOPE="all"; fi
-          if [ "$SCOPE" = "single" ] && [ -z "$ACCOUNT" ]; then ACCOUNT="$BLABLALINK_DEFAULT_ACCOUNT"; fi
-          if [ "$SCOPE" = "single" ] && [ -z "$ACCOUNT" ]; then
-            echo "Missing account" >&2
-            exit 1
-          fi
-          MEMBER_ARGS=()
-          if [ -n "$MEMBER_ID" ]; then MEMBER_ARGS+=(--member-id "$MEMBER_ID"); fi
-          python -m lib.cli.run_job nikke-pipeline --scope "$SCOPE" --account "$ACCOUNT" "${MEMBER_ARGS[@]}"
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: python benchmarks/cloudflare_geo_probe.py
