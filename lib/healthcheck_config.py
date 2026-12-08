@@ -18,7 +18,7 @@ from .google_sheets.healthcheck import (
     get_common_config_spreadsheet_id,
     healthcheck_rows_fingerprint,
     normalize_label,
-    read_healthcheck_rows,
+    read_training_healthcheck_rows as read_healthcheck_rows,
 )
 
 TRAIT_ABBREVIATIONS = {

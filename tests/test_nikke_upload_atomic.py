@@ -382,6 +382,8 @@ def test_quota_retry_completes_the_same_atomic_upload(pipeline, kind):
 
 
 def test_multiple_clients_share_a_read_limit_across_updates(pipeline):
+    # Deliberately small test budget: the production pipeline now makes fewer reads.
+    pipeline.limiter = RequestLimiter(limit=24, clock=lambda: pipeline.now, sleep=pipeline._advance)
     for _ in range(3):
         pipeline.run()
         assert pipeline.results["upload"].ok

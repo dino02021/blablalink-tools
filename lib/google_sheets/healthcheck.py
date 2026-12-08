@@ -9,6 +9,11 @@ import os
 import re
 import unicodedata
 from typing import Any
+from urllib.parse import quote
+
+from gspread import Client
+from gspread.exceptions import APIError
+from gspread.urls import SPREADSHEET_VALUES_URL
 
 from .auth import get_gspread_client
 
@@ -25,6 +30,34 @@ def get_common_config_spreadsheet_id() -> str:
 def read_healthcheck_rows() -> list[dict[str, str]]:
     worksheet = _open_healthcheck_worksheet()
     return _parse_rows(worksheet.get("A1:F"))
+
+
+def read_training_healthcheck_rows() -> list[dict[str, str]]:
+    """Read the same A:F values fresh, without loading unrelated workbook metadata."""
+    try:
+        client = get_gspread_client()
+    except Exception:
+        # Keep the existing missing-credentials and unreadable-sheet diagnostics.
+        return read_healthcheck_rows()
+    if isinstance(client, Client):
+        transport = getattr(client, "http_client", client)
+        key = get_common_config_spreadsheet_id()
+        title = HEALTHCHECK_WORKSHEET.replace("'", "''")
+        url = SPREADSHEET_VALUES_URL % (quote(key, safe=""), quote(f"'{title}'!A1:F", safe=""))
+        try:
+            data = transport.request("get", url, params={
+                "majorDimension": "ROWS", "valueRenderOption": "FORMATTED_VALUE",
+            }).json()
+        except APIError as exc:
+            if exc.response.status_code not in (400, 403, 404):
+                raise
+        else:
+            response_range = data.get("range", "") if isinstance(data, dict) else ""
+            if isinstance(response_range, str) and response_range.split("!", 1)[0].strip("'") == HEALTHCHECK_WORKSHEET:
+                values = data.get("values", [])
+                if isinstance(values, list) and all(isinstance(row, list) for row in values):
+                    return _parse_rows(values)
+    return read_healthcheck_rows()
 
 
 def healthcheck_rows_fingerprint(rows: list[dict[str, Any]]) -> str:
