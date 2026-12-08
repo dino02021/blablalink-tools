@@ -25,6 +25,7 @@ from ..google_sheets.auth import get_gspread_client
 from ..log import log_exc
 from ..utils import load_session, run_with_session_context
 from .common import JobResult, resolve_account, run_coro_sync
+from .nikke_timing import nikke_phase
 from .nikke_upload import resolve_character_sheet_target
 
 
@@ -75,7 +76,8 @@ async def _batch_download_with_ctx(
     healthcheck_snapshot: HealthcheckSnapshot,
     target_member_id: str | None = None,
 ) -> Dict[str, Any]:
-    guild_id, _fetched_open_id, nikke_area_id = await fetch_union_info(ctx)
+    with nikke_phase("lookup_download_account"):
+        guild_id, _fetched_open_id, nikke_area_id = await fetch_union_info(ctx)
     target_guild_id = str(guild_id or "").strip()
     target_nikke_area_id = str(nikke_area_id or "").strip()
     if not target_guild_id or not target_nikke_area_id:
@@ -84,15 +86,17 @@ async def _batch_download_with_ctx(
         target_sheet_id, _target_sheet_name = resolve_character_sheet_target(target_guild_id)
     except ValueError as exc:
         return {"guild_id": target_guild_id, "files": [], "ok_count": 0, "total_count": 0, "skip_reason": str(exc)}
-    spreadsheet = get_gspread_client().open_by_key(target_sheet_id)
-    ensure_healthcheck_snapshot_current(healthcheck_snapshot)
-    header_fingerprint = validate_training_headers(spreadsheet, healthcheck_snapshot)
-    healthcheck_context = build_download_context(healthcheck_snapshot, target_sheet_id, header_fingerprint)
-    guild_id, members = await fetch_guild_members(
-        ctx,
-        guild_id=target_guild_id,
-        nikke_area_id=target_nikke_area_id,
-    )
+    with nikke_phase("download_sheet_preflight"):
+        spreadsheet = get_gspread_client().open_by_key(target_sheet_id)
+        ensure_healthcheck_snapshot_current(healthcheck_snapshot)
+        header_fingerprint = validate_training_headers(spreadsheet, healthcheck_snapshot)
+        healthcheck_context = build_download_context(healthcheck_snapshot, target_sheet_id, header_fingerprint)
+    with nikke_phase("fetch_roster"):
+        guild_id, members = await fetch_guild_members(
+            ctx,
+            guild_id=target_guild_id,
+            nikke_area_id=target_nikke_area_id,
+        )
     if not guild_id:
         return {"guild_id": "", "files": [], "ok_count": 0, "total_count": 0}
 
@@ -120,65 +124,66 @@ async def _batch_download_with_ctx(
     seen_paths: set[str] = set()
     ok_count = 0
     total_count = 0
-    for member in members:
-        if not isinstance(member, dict):
-            raise ValueError("聯盟成員名單格式不完整，停止下載")
-        nickname = str(member.get("nickname", "") or "").strip()
-        member_id = str(member.get("member_id", "") or "").strip()
-        if not nickname or not member_id:
-            raise ValueError("聯盟成員名單缺少名稱或 Blabla ID，停止下載")
-        output_key = str(build_character_details_path(nickname)).casefold()
-        if member_id in seen_ids or output_key in seen_paths:
-            raise ValueError("聯盟名單包含重複 ID 或資料檔名，停止下載")
-        seen_ids.add(member_id)
-        seen_paths.add(output_key)
+    with nikke_phase("serial_members"):
+        for member in members:
+            if not isinstance(member, dict):
+                raise ValueError("聯盟成員名單格式不完整，停止下載")
+            nickname = str(member.get("nickname", "") or "").strip()
+            member_id = str(member.get("member_id", "") or "").strip()
+            if not nickname or not member_id:
+                raise ValueError("聯盟成員名單缺少名稱或 Blabla ID，停止下載")
+            output_key = str(build_character_details_path(nickname)).casefold()
+            if member_id in seen_ids or output_key in seen_paths:
+                raise ValueError("聯盟名單包含重複 ID 或資料檔名，停止下載")
+            seen_ids.add(member_id)
+            seen_paths.add(output_key)
 
-        total_count += 1
-        try:
-            user_characters = await fetch_user_characters(
-                ctx,
-                intl_open_id=member_id,
-                nikke_area_id=target_nikke_area_id,
-            )
-        except Exception as exc:  # noqa: BLE001
-            log_exc(exc)
-            failed_members.append({"nickname": nickname, "member_id": member_id, "message": f"持有角色查詢失敗：{exc}"})
-            continue
-        if not user_characters:
-            failed_members.append({"nickname": nickname, "member_id": member_id, "message": "無法取得持有角色資料"})
-            continue
-        name_codes = [item.get("name_code") for item in user_characters if isinstance(item, dict)]
-        filtered = _filter_checklist_items(checklist_items, name_codes)
-        if not filtered:
-            skipped_members.append({"nickname": nickname, "member_id": member_id, "message": "未持有本次檢查角色"})
-            continue
-        user_character_lookup = _build_user_character_lookup(user_characters)
+            total_count += 1
+            try:
+                user_characters = await fetch_user_characters(
+                    ctx,
+                    intl_open_id=member_id,
+                    nikke_area_id=target_nikke_area_id,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log_exc(exc)
+                failed_members.append({"nickname": nickname, "member_id": member_id, "message": f"持有角色查詢失敗：{exc}"})
+                continue
+            if not user_characters:
+                failed_members.append({"nickname": nickname, "member_id": member_id, "message": "無法取得持有角色資料"})
+                continue
+            name_codes = [item.get("name_code") for item in user_characters if isinstance(item, dict)]
+            filtered = _filter_checklist_items(checklist_items, name_codes)
+            if not filtered:
+                skipped_members.append({"nickname": nickname, "member_id": member_id, "message": "未持有本次檢查角色"})
+                continue
+            user_character_lookup = _build_user_character_lookup(user_characters)
 
-        try:
-            is_downloaded = await fetch_user_character_details(
-                ctx,
-                filtered,
-                nickname,
-                intl_open_id=member_id,
-                nikke_area_id=target_nikke_area_id,
-                function_id_targets=function_id_targets,
-                user_character_lookup=user_character_lookup,
-                healthcheck_context=healthcheck_context,
-            )
-        except Exception as exc:  # noqa: BLE001
-            log_exc(exc)
-            failed_members.append({"nickname": nickname, "member_id": member_id, "message": f"角色詳情下載失敗：{exc}"})
-            continue
-        if not is_downloaded:
-            failed_members.append({"nickname": nickname, "member_id": member_id, "message": "角色詳情下載失敗或不完整"})
-            continue
-        outfile = build_character_details_path(nickname)
-        if not outfile.exists():
-            failed_members.append({"nickname": nickname, "member_id": member_id, "message": "下載完成後找不到資料檔"})
-            continue
-        ok_count += 1
-        created_files.append(outfile.name)
-        expected_members.append({"nickname": nickname, "member_id": member_id, "expected_name_codes": [str(code) for code, _ in filtered]})
+            try:
+                is_downloaded = await fetch_user_character_details(
+                    ctx,
+                    filtered,
+                    nickname,
+                    intl_open_id=member_id,
+                    nikke_area_id=target_nikke_area_id,
+                    function_id_targets=function_id_targets,
+                    user_character_lookup=user_character_lookup,
+                    healthcheck_context=healthcheck_context,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log_exc(exc)
+                failed_members.append({"nickname": nickname, "member_id": member_id, "message": f"角色詳情下載失敗：{exc}"})
+                continue
+            if not is_downloaded:
+                failed_members.append({"nickname": nickname, "member_id": member_id, "message": "角色詳情下載失敗或不完整"})
+                continue
+            outfile = build_character_details_path(nickname)
+            if not outfile.exists():
+                failed_members.append({"nickname": nickname, "member_id": member_id, "message": "下載完成後找不到資料檔"})
+                continue
+            ok_count += 1
+            created_files.append(outfile.name)
+            expected_members.append({"nickname": nickname, "member_id": member_id, "expected_name_codes": [str(code) for code, _ in filtered]})
 
     return {
         "guild_id": guild_id,
