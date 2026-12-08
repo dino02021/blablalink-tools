@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import tempfile
 import time
+import unicodedata
 from unittest.mock import patch
 
 from .. import log as project_log
@@ -32,6 +33,7 @@ PACE = .05
 EXPECTED_SERVICE_CODE = "1301002"
 TEMPORARY_SERVICE_CODE = "1300018"
 PROFILE_ENV = "BLABLALINK_NIKKE_PARALLEL_PROFILE"
+EXPECTED_NAMES_ENV = "BLABLALINK_NIKKE_EXPECTED_MISSING_NAMES"
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 
 
@@ -284,6 +286,26 @@ def prepare_parallel_reads(accounts, snapshot, staging, profile):
         return None
 
 
+def _expected_historical_pair(raw, readings):
+    def clean(value):
+        return unicodedata.normalize("NFKC", str(value or "")).strip()
+
+    try:
+        expected = json.loads(raw)
+    except (TypeError, ValueError):
+        expected = None
+    actual = [
+        clean(item.get("nickname"))
+        for result, _ in readings
+        for item in result.outputs.get("failed_members", [])
+    ]
+    if (not isinstance(expected, list) or len(expected) != 2
+            or not all(isinstance(name, str) and clean(name) for name in expected)
+            or len(set(map(clean, expected))) != 2
+            or sorted(map(clean, expected)) != sorted(actual)):
+        raise ValueError("Read-only verification did not match the two previously approved misses")
+
+
 def verify_parallel_read(save_local_profile=None):
     """Use a same-snapshot serial reference and exact document equality. No writes."""
     from .nikke_pipeline import _resolve_accounts
@@ -291,6 +313,13 @@ def verify_parallel_read(save_local_profile=None):
     accounts = _resolve_accounts("all", None)
     if len(accounts) != 2 or len(set(accounts)) != 2:
         raise ValueError("Read-only verification requires two accounts")
+    approved_profile = os.getenv(PROFILE_ENV, "")
+    expected_names = os.getenv(EXPECTED_NAMES_ENV, "")
+    if save_local_profile is not None:
+        if os.getenv("GITHUB_ACTIONS") == "true":
+            raise ValueError("Profiles may not be exported by Actions")
+        if not approved_profile and not expected_names:
+            raise ValueError("Private bootstrap requires the previously approved two names")
     snapshot = load_healthcheck_snapshot()
     with tempfile.TemporaryDirectory(prefix="nikke-read-verification-") as tmp:
         root = Path(tmp)
@@ -307,17 +336,16 @@ def verify_parallel_read(save_local_profile=None):
                 raise ValueError("Read-only verification must include all 62 expected payloads")
             if any(item.profile()["total"] != 32 for item in checked):
                 raise ValueError("Unexpected roster count in read-only verification")
+            if expected_names:
+                _expected_historical_pair(expected_names, readings)
             print(f"nikke_read_only stage={stage} seconds={seconds:.3f} valid_members=62 rosters=2", flush=True)
             summaries.append(checked)
         if summaries[0] != summaries[1]:
             raise ValueError("Read-only parity mismatch: do not activate speculative reads")
         profile = {item.guild: item.profile() for item in summaries[0]}
-        protected = os.getenv(PROFILE_ENV, "")
-        if protected and parse_profile(protected) != profile:
+        if approved_profile and parse_profile(approved_profile) != profile:
             raise ValueError("Read-only verification did not match the approved roster")
         if save_local_profile is not None:
-            if os.getenv("GITHUB_ACTIONS") == "true":
-                raise ValueError("Profiles may not be exported by Actions")
             # Explicit private local output, never overwritten or printed.
             fd = os.open(save_local_profile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:

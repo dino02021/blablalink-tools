@@ -152,3 +152,9 @@ def test_pipeline_never_uploads_speculative_data_on_failed_guard(prefetch_outcom
                                         "serial B", "write B", "ack B"]
     else:
         assert not result.ok and events == ["prepare isolated reads"]
+
+def test_private_profile_bootstrap_requires_the_exact_historical_pair():
+    result = JobResult(ok=False, outputs={"failed_members": [{"nickname": "Fixture A"}, {"nickname": "Fixture B"}]})
+    parallel._expected_historical_pair('["Fixture B", "Fixture A"]', [(result, {})])
+    with pytest.raises(ValueError):
+        parallel._expected_historical_pair('["Wrong Person", "Fixture A"]', [(result, {})])
