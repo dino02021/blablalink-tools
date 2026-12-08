@@ -2,136 +2,45 @@ name: sync_upload
 
 on:
   workflow_dispatch:
-    inputs:
-      scheduler_source:
-        description: "Optional scheduler source"
-        required: false
-        type: string
-      scheduler_job_name:
-        description: "Optional scheduler job name"
-        required: false
-        type: string
-      scheduler_fire_time:
-        description: "Optional scheduler fire time"
-        required: false
-        type: string
-      scope:
-        description: "Account scope"
-        required: true
-        type: choice
-        default: all
-        options:
-          - single
-          - all
-      account:
-        description: "Override account slug"
-        required: false
-        type: string
+
+permissions:
+  contents: read
 
 jobs:
-  upload_sync:
+  sync_runtime_bench:
     runs-on: ubuntu-latest
-    env:
-      BLABLALINK_SYNC_DIRECT_REQUEST: ${{ inputs.scope == 'all' && '1' || '0' }}
-      BLABLALINK_CLOUD_DATA_REPO: dino02021/BlaBlaLinkTool-data
-      BLABLALINK_CLOUD_DATA_BRANCH: main
-      BLABLALINK_CLOUD_DATA_TOKEN: ${{ secrets.BLABLALINK_CLOUD_DATA_TOKEN }}
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Pin Playwright for sync only
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          requirements = Path("requirements.txt").read_bytes()
-          previous = b"playwright==1.41.2"
-          lines = requirements.splitlines(keepends=True)
-          matches = [i for i, line in enumerate(lines) if line.strip() == previous]
-          if len(matches) != 1:
-              raise SystemExit("Expected exactly one original Playwright requirement")
-          i = matches[0]
-          lines[i] = lines[i].replace(previous, b"playwright==1.65.3")
-          Path(".github/runtime/sync_actions_requirements.txt").write_bytes(b"".join(lines))
-          PY
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
-          cache-dependency-path: .github/runtime/sync_actions_requirements.txt
-      - name: Restore Playwright Chromium
-        if: env.BLABLALINK_SYNC_DIRECT_REQUEST != '1'
-        uses: actions/cache@v4
-        id: chromium
-        with:
-          path: ~/.cache/ms-playwright
-          key: blablalink-sync-playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/runtime/sync_actions_requirements.txt') }}
-      - name: Install runtime
-        run: |
-          python -m pip install -r .github/runtime/sync_actions_requirements.txt
-          if [ "$BLABLALINK_SYNC_DIRECT_REQUEST" != "1" ] && [ "${{ steps.chromium.outputs.cache-hit }}" != "true" ]; then
-            python -m playwright install chromium
-          fi
-      - name: Prepare runtime directories
+      - name: Compare current and lean runtime
         shell: bash
         run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          mkdir -p "$SETTINGS_DIR"
-      - name: Restore session file
-        shell: bash
-        env:
-          BLABLALINK_SESSIONS_JSON: ${{ secrets.BLABLALINK_SESSIONS_JSON }}
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          printf '%s' "$BLABLALINK_SESSIONS_JSON" > "$SETTINGS_DIR/sessions.json"
-      - name: Restore union account map
-        if: ${{ inputs.scope == 'all' }}
-        shell: bash
-        env:
-          BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          SETTINGS_DIR="$SETTINGS_DIR" python - <<'PY'
-          import base64
-          import json
-          import os
+          set -euo pipefail
+          sed s/playwright==1.41.2/playwright==1.65.3/ requirements.txt > "$RUNNER_TEMP/sync-full.txt"
+          grep -E '^(playwright|gspread|google-auth)==' "$RUNNER_TEMP/sync-full.txt" > "$RUNNER_TEMP/sync-lean.txt"
+          python -m pip download --disable-pip-version-check -r "$RUNNER_TEMP/sync-full.txt" -d "$RUNNER_TEMP/deps" >/dev/null
+          python - <<'PY'
+          import os, statistics, subprocess, sys, time
           from pathlib import Path
-
-          raw = os.environ.get("BLABLALINK_UNION_ACCOUNT_MAP_JSON", "").strip()
-          if not raw:
-              raise SystemExit("Missing BLABLALINK_UNION_ACCOUNT_MAP_JSON")
-
-          try:
-              data = json.loads(raw)
-          except Exception:
-              data = json.loads(base64.b64decode(raw.encode("utf-8"), validate=True).decode("utf-8"))
-
-          path = Path(os.environ["SETTINGS_DIR"]) / "union_account_map.json"
-          path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+          tmp=Path(os.environ["RUNNER_TEMP"])
+          timings={"full": [], "lean": []}
+          for rep in range(3):
+              for kind in (("full","lean") if rep != 1 else ("lean","full")):
+                  env_dir=tmp / f"venv-{kind}-{rep}"
+                  subprocess.run([sys.executable,"-m","venv","--system-site-packages",str(env_dir)],check=True)
+                  py=env_dir / "bin" / "python"
+                  t=time.perf_counter()
+                  subprocess.run([py,"-m","pip","install","--disable-pip-version-check","--no-index","--find-links",tmp / "deps","-r",tmp / f"sync-{kind}.txt"],check=True,stdout=subprocess.DEVNULL)
+                  timings[kind].append(time.perf_counter()-t)
+                  subprocess.run([py,"-m","lib.cli.run_job","sync-upload","--help"],check=True,stdout=subprocess.DEVNULL)
+                  subprocess.run([py,"-c","from playwright.sync_api import sync_playwright; from google.oauth2.service_account import Credentials; import gspread; p=sync_playwright().start(); r=p.request.new_context(); r.dispose(); p.stop()"],check=True)
+                  print(f"sync_install mode={kind} seconds={timings[kind][-1]:.3f}",flush=True)
+          print("sync_medians", {k: round(statistics.median(v),3) for k,v in timings.items()})
           PY
-      - name: Restore nikke sheet mapping
-        shell: bash
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          cp ".github/runtime/nikke_google_sheets_id.json" "$SETTINGS_DIR/google_sheets_id.json"
-      - name: Restore Google credentials file
-        shell: bash
-        env:
-          BLABLALINK_GOOGLE_CREDENTIALS_JSON: ${{ secrets.BLABLALINK_GOOGLE_CREDENTIALS_JSON }}
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          printf '%s' "$BLABLALINK_GOOGLE_CREDENTIALS_JSON" > "$SETTINGS_DIR/service_account.json"
-      - name: Run sync upload
-        shell: bash
-        env:
-          BLABLALINK_DEFAULT_ACCOUNT: ${{ secrets.BLABLALINK_DEFAULT_ACCOUNT }}
-          BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
-        run: |
-          ACCOUNT="${{ inputs.account }}"
-          SCOPE="${{ inputs.scope }}"
-          if [ -z "$SCOPE" ]; then SCOPE="all"; fi
-          if [ "$SCOPE" = "single" ] && [ -z "$ACCOUNT" ]; then ACCOUNT="$BLABLALINK_DEFAULT_ACCOUNT"; fi
-          if [ "$SCOPE" = "single" ] && [ -z "$ACCOUNT" ]; then
-            echo "Missing account" >&2
-            exit 1
-          fi
-          python -m lib.cli.run_job sync-upload --scope "$SCOPE" --account "$ACCOUNT"
+
