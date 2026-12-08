@@ -28,6 +28,7 @@ from ..log import log_msg
 from ..utils import run_with_session_context
 from .common import JobResult
 from .nikke_batch_download import run_nikke_batch_download
+from .nikke_transport_probe import diagnostic_request_context
 from .nikke_upload import resolve_character_sheet_target
 
 
@@ -130,6 +131,7 @@ def _download_worker(account, snapshot, output_dir, gate):
     timings = defaultdict(list) if os.getenv("NIKKE_LATENCY_TRACE") == "1" else None
     lifetime = time.perf_counter()
     lifecycle = {"setup": 0., "close": 0.}
+    transport_protocols = {}
 
     async def runner(state, handler):
         runner_start = time.perf_counter()
@@ -137,11 +139,15 @@ def _download_worker(account, snapshot, output_dir, gate):
         async def wrap(ctx):
             nonlocal close_start
             lifecycle["setup"] += time.perf_counter() - runner_start
-            # Training download's session handler only uses the request API.
-            class Context:
-                request = _ObservedRequests(ctx.request, gate, reasons, timings)
-            try:
+            async def execute(transport):
+                class Context:
+                    request = _ObservedRequests(transport, gate, reasons, timings)
                 return await handler(Context())
+            try:
+                if os.getenv("NIKKE_DIAGNOSTIC_HTTPX") != "1":
+                    return await execute(ctx.request)
+                async with diagnostic_request_context(ctx, transport_protocols) as candidate:
+                    return await execute(candidate)
             finally:
                 close_start = time.perf_counter()
         try:
@@ -167,6 +173,10 @@ def _download_worker(account, snapshot, output_dir, gate):
             p90 = ranked[math.ceil(.90 * len(ranked)) - 1]
             clauses.append(f"{key}:n={len(times)},gate_s={sum(waits):.3f},response_s={sum(calls):.3f},median_s={median(calls):.3f},p90_s={p90:.3f}")
         print(f"nikke_trace worker_s={time.perf_counter()-lifetime:.3f} setup_s={lifecycle['setup']:.3f} close_s={lifecycle['close']:.3f} " + " ".join(clauses), flush=True)
+    if transport_protocols:
+        count = sum(transport_protocols.values())
+        h2 = transport_protocols.get("HTTP/2", 0)
+        print(f"nikke_transport negotiated_h2={h2} total_responses={count}", flush=True)
     return result, reasons
 
 
@@ -388,15 +398,59 @@ def verify_parallel_read(save_local_profile=None, *, profile_only=False):
             print("nikke_read_only exact_documents=62 exact_known_missing=2 parity=true", flush=True)
 
 
+def verify_transport_ab(*, reverse=False):
+    """Compare two read-only cohorts on the same host and one snapshot."""
+    from .nikke_pipeline import _resolve_accounts
+
+    accounts = _resolve_accounts("all", None)
+    if len(accounts) != 2 or len(set(accounts)) != 2:
+        raise ValueError("Transport verification requires two accounts")
+    snapshot = load_healthcheck_snapshot()
+    approved = parse_profile(os.getenv(PROFILE_ENV, ""))
+    prior_names = os.getenv(EXPECTED_NAMES_ENV, "")
+    if approved is None and not prior_names:
+        raise ValueError("Transport verification requires the verified roster or known pair")
+    stages = []
+    order = [("playwright", "0"), ("httpx", "1")]
+    if reverse:
+        order.reverse()
+    with tempfile.TemporaryDirectory(prefix="nikke-read-transport-") as tmp:
+        for stage, switch in order:
+            with patch.dict(os.environ, {"NIKKE_DIAGNOSTIC_HTTPX": switch, "NIKKE_LATENCY_TRACE": "1"}):
+                readings, directories, elapsed, throttled = _gather(accounts, snapshot, Path(tmp), True, stage)
+            if throttled:
+                raise ReadCooldown("Transport verification stopped on upstream errors")
+            checked = [
+                check_download(account, snapshot, result, reasons, folder)
+                for account, (result, reasons), folder in zip(accounts, readings, directories)
+            ]
+            if sorted(len(item.member_hashes) for item in checked) != [30, 32]:
+                raise ValueError("Transport verification must include all expected payloads")
+            if approved is not None and {s.guild: s.profile() for s in checked} != approved:
+                raise ValueError("Transport data did not match verified profile")
+            if prior_names:
+                _expected_historical_pair(prior_names, readings)
+            print(f"nikke_transport stage={stage} seconds={elapsed:.3f} valid_members=62", flush=True)
+            stages.append(checked)
+    if stages[0] != stages[1]:
+        raise ValueError("Transport payloads not identical")
+    print("nikke_transport exact_documents=62 exact_known_missing=2 parity=true", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Read-only training parallel/serial verification")
     parser.add_argument("--verify", action="store_true", required=True)
     parser.add_argument("--save-local-profile", type=Path)
     parser.add_argument("--profile-only", action="store_true")
+    parser.add_argument("--transport-ab", action="store_true")
+    parser.add_argument("--transport-order-reverse", action="store_true")
     args = parser.parse_args()
     try:
         with patch.object(project_log, "log", lambda _line: None):
-            verify_parallel_read(args.save_local_profile, profile_only=args.profile_only)
+            if args.transport_ab:
+                verify_transport_ab(reverse=args.transport_order_reverse)
+            else:
+                verify_parallel_read(args.save_local_profile, profile_only=args.profile_only)
     except Exception as exc:
         # No credential, guild, member, file ID or private observations in CI logs.
         print(f"nikke_read_only parity=false category={type(exc).__name__}", flush=True)
