@@ -51,21 +51,9 @@ jobs:
       BLABLALINK_CLOUD_DATA_TOKEN: ${{ secrets.BLABLALINK_CLOUD_DATA_TOKEN }}
     steps:
       - uses: actions/checkout@v4
-      - name: Pin Playwright for training only
+      - name: Generate training-only runtime pins
         shell: bash
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          requirements = Path("requirements.txt").read_bytes()
-          previous = b"playwright==1.41.2"
-          lines = requirements.splitlines(keepends=True)
-          matches = [i for i, line in enumerate(lines) if line.strip() == previous]
-          if len(matches) != 1:
-              raise SystemExit("Expected exactly one original Playwright requirement")
-          i = matches[0]
-          lines[i] = lines[i].replace(previous, b"playwright==1.65.3")
-          Path(".github/runtime/nikke_actions_requirements.txt").write_bytes(b"".join(lines))
-          PY
+        run: python3 .github/runtime/nikke_training_requirements.py
       - uses: actions/setup-python@v5
         id: python
         with:
@@ -81,23 +69,12 @@ jobs:
           path: |
             ${{ runner.temp }}/blablalink-training-runtime/python
             ${{ runner.temp }}/blablalink-training-runtime/chromium
-          key: blablalink-training-runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.runtime_image.outputs.os }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('.github/runtime/nikke_actions_requirements.txt', '.github/workflows/nikke_pipeline_run.yml') }}
+          key: blablalink-training-runtime-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.runtime_image.outputs.os }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('.github/runtime/nikke_actions_requirements.txt', '.github/runtime/nikke_training_runtime.sh') }}
       - name: Prepare training runtime
         shell: bash
         env:
           RUNTIME_CACHE_HIT: ${{ steps.runtime.outputs.cache-hit }}
-        run: |
-          set -euo pipefail
-          runtime="$RUNNER_TEMP/blablalink-training-runtime"
-          export PYTHONPATH="$runtime/python"
-          export PLAYWRIGHT_BROWSERS_PATH="$runtime/chromium"
-          if [ "$RUNTIME_CACHE_HIT" != "true" ] || \
-              ! python -c 'import gspread, playwright' || \
-              ! compgen -G "$PLAYWRIGHT_BROWSERS_PATH/chromium_headless_shell-*/INSTALLATION_COMPLETE" >/dev/null; then
-            python -m pip install --disable-pip-version-check --upgrade --target "$PYTHONPATH" -r .github/runtime/nikke_actions_requirements.txt
-            python -m playwright install chromium --only-shell
-          fi
-          printf 'PYTHONPATH=%s\nPLAYWRIGHT_BROWSERS_PATH=%s\n' "$PYTHONPATH" "$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
+        run: bash .github/runtime/nikke_training_runtime.sh
       - name: Prepare runtime directories
         shell: bash
         run: |
