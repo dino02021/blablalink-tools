@@ -1,121 +1,24 @@
 name: sync_upload
-
 on:
   workflow_dispatch:
-    inputs:
-      scheduler_source:
-        description: "Optional scheduler source"
-        required: false
-        type: string
-      scheduler_job_name:
-        description: "Optional scheduler job name"
-        required: false
-        type: string
-      scheduler_fire_time:
-        description: "Optional scheduler fire time"
-        required: false
-        type: string
-      scope:
-        description: "Account scope"
-        required: true
-        type: choice
-        default: all
-        options:
-          - single
-          - all
-      account:
-        description: "Override account slug"
-        required: false
-        type: string
+
+permissions:
+  contents: read
 
 jobs:
-  upload_sync:
+  startup_only:
     runs-on: ubuntu-latest
-    env:
-      BLABLALINK_SYNC_DIRECT_REQUEST: ${{ inputs.scope == 'all' && '1' || '0' }}
-      BLABLALINK_CLOUD_DATA_REPO: dino02021/BlaBlaLinkTool-data
-      BLABLALINK_CLOUD_DATA_BRANCH: main
-      BLABLALINK_CLOUD_DATA_TOKEN: ${{ secrets.BLABLALINK_CLOUD_DATA_TOKEN }}
+    timeout-minutes: 4
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
-      - name: Restore Playwright Chromium
-        if: env.BLABLALINK_SYNC_DIRECT_REQUEST != '1'
-        uses: actions/cache@v4
-        id: chromium
-        with:
-          path: ~/.cache/ms-playwright
-          key: blablalink-sync-playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements.txt') }}
-      - name: Install runtime
-        run: |
-          python -m pip install -r requirements.txt
-          if [ "$BLABLALINK_SYNC_DIRECT_REQUEST" != "1" ] && [ "${{ steps.chromium.outputs.cache-hit }}" != "true" ]; then
-            python -m playwright install chromium
-          fi
-      - name: Prepare runtime directories
+      - name: Compare dependency startup only (no application requests)
         shell: bash
         run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          mkdir -p "$SETTINGS_DIR"
-      - name: Restore session file
-        shell: bash
-        env:
-          BLABLALINK_SESSIONS_JSON: ${{ secrets.BLABLALINK_SESSIONS_JSON }}
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          printf '%s' "$BLABLALINK_SESSIONS_JSON" > "$SETTINGS_DIR/sessions.json"
-      - name: Restore union account map
-        if: ${{ inputs.scope == 'all' }}
-        shell: bash
-        env:
-          BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          SETTINGS_DIR="$SETTINGS_DIR" python - <<'PY'
-          import base64
-          import json
-          import os
-          from pathlib import Path
+          python sync_startup_local.py
 
-          raw = os.environ.get("BLABLALINK_UNION_ACCOUNT_MAP_JSON", "").strip()
-          if not raw:
-              raise SystemExit("Missing BLABLALINK_UNION_ACCOUNT_MAP_JSON")
-
-          try:
-              data = json.loads(raw)
-          except Exception:
-              data = json.loads(base64.b64decode(raw.encode("utf-8"), validate=True).decode("utf-8"))
-
-          path = Path(os.environ["SETTINGS_DIR"]) / "union_account_map.json"
-          path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-          PY
-      - name: Restore nikke sheet mapping
-        shell: bash
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          cp ".github/runtime/nikke_google_sheets_id.json" "$SETTINGS_DIR/google_sheets_id.json"
-      - name: Restore Google credentials file
-        shell: bash
-        env:
-          BLABLALINK_GOOGLE_CREDENTIALS_JSON: ${{ secrets.BLABLALINK_GOOGLE_CREDENTIALS_JSON }}
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          printf '%s' "$BLABLALINK_GOOGLE_CREDENTIALS_JSON" > "$SETTINGS_DIR/service_account.json"
-      - name: Run sync upload
-        shell: bash
-        env:
-          BLABLALINK_DEFAULT_ACCOUNT: ${{ secrets.BLABLALINK_DEFAULT_ACCOUNT }}
-          BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
-        run: |
-          ACCOUNT="${{ inputs.account }}"
-          SCOPE="${{ inputs.scope }}"
-          if [ -z "$SCOPE" ]; then SCOPE="all"; fi
-          if [ "$SCOPE" = "single" ] && [ -z "$ACCOUNT" ]; then ACCOUNT="$BLABLALINK_DEFAULT_ACCOUNT"; fi
-          if [ "$SCOPE" = "single" ] && [ -z "$ACCOUNT" ]; then
-            echo "Missing account" >&2
-            exit 1
-          fi
-          python -m lib.cli.run_job sync-upload --scope "$SCOPE" --account "$ACCOUNT"
