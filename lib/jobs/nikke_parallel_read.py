@@ -11,7 +11,7 @@ from email.utils import parsedate_to_datetime
 import hashlib
 import json
 import math
-from multiprocessing import Manager
+from multiprocessing import get_context
 import os
 from pathlib import Path
 import re
@@ -230,7 +230,10 @@ def parse_profile(raw):
 def _gather(accounts, snapshot, parent, parallel, stage):
     """Returns ordered results; only exactly two isolated browser processes can run."""
     started = time.perf_counter()
-    with Manager() as manager:
+    # A Linux fork would copy the parent's already-open authorized Sheets
+    # transport and ContextVar. Spawn isolates process/socket/session state.
+    workers = get_context("spawn")
+    with workers.Manager() as manager:
         gate = Gate(manager.Lock(), manager.Value("d", 0.0), manager.Value("i", 0),
                     manager.Value("b", False), PACE)
         folders = []
@@ -238,13 +241,21 @@ def _gather(accounts, snapshot, parent, parallel, stage):
             folder = parent / f"{stage}-{index}"
             folder.mkdir()
             folders.append(folder)
-        with ProcessPoolExecutor(max_workers=2 if parallel else 1) as pool:
-            completed = [
-                pool.submit(_download_worker, account, snapshot, folder, gate)
-                for account, folder in zip(accounts, folders)
-            ]
-            readings = [task.result() for task in completed]
+        try:
+            with ProcessPoolExecutor(max_workers=2 if parallel else 1, mp_context=workers) as pool:
+                completed = [
+                    pool.submit(_download_worker, account, snapshot, folder, gate)
+                    for account, folder in zip(accounts, folders)
+                ]
+                readings = [task.result() for task in completed]
+        except Exception as exc:
+            if gate.throttled.value or gate.temporary_errors.value >= 3:
+                raise ReadCooldown("上游暫停練度讀取，本次未寫入；請稍後再試") from exc
+            raise
         throttled = gate.throttled.value or gate.temporary_errors.value >= 3
+        if gate.temporary_errors.value and not throttled:
+            # A serial fallback is allowed only after the observed cooldown.
+            time.sleep(max(0.0, gate.next_start.value - time.monotonic()))
     return readings, folders, time.perf_counter() - started, throttled
 
 
