@@ -19,6 +19,7 @@ from .nikke_batch_download import run_nikke_batch_download
 from .nikke_parallel_read import PROFILE_ENV, ReadCooldown, parse_profile, prepare_parallel_reads
 from .nikke_timing import nikke_phase
 from .nikke_upload import resolve_character_sheet_target, run_nikke_upload
+from .session_runtime import reuse_browser_for_operation
 
 
 def _clean_union_account_map(raw: Any) -> List[Dict[str, str]]:
@@ -197,7 +198,9 @@ def run_nikke_pipeline(
                 union, slug = _resolve_member_route(target_sheet)
             except ValueError as exc:
                 return JobResult(ok=False, message=str(exc))
-            return _run_nikke_pipeline("single", None, target_member_id, member_route=(union, slug, target_sheet))
+            # Share Chromium, not the cookie contexts, across the two live checks.
+            with reuse_browser_for_operation():
+                return _run_nikke_pipeline("single", None, target_member_id, member_route=(union, slug, target_sheet))
         profile = parse_profile(os.getenv(PROFILE_ENV, ""))
         if profile is not None and str(scope or "").strip().lower() == "all" and not target_member_id:
             with tempfile.TemporaryDirectory(prefix="nikke-read-prefetch-") as tmp:
@@ -330,6 +333,7 @@ def _run_nikke_pipeline(
             upload_result = run_nikke_upload(
                 account=slug, files=files, sheet_id=target_sheet_id, healthcheck_snapshot=snapshot,
                 expected_members=download_result.outputs.get("expected_members"),
+                **({"expected_union_id": member_route[0]} if member_route else {}),
                 **({"input_dir": staged_directory,
                     "expected_roster": (guild_id, profile[guild_id]["roster_sha256"])}
                    if staged_directory is not None else {}),

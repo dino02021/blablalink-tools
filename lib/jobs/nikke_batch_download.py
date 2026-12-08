@@ -28,6 +28,7 @@ from ..utils import load_session, run_with_session_context
 from .common import JobResult, resolve_account, run_coro_sync
 from .nikke_timing import nikke_phase
 from .nikke_upload import resolve_character_sheet_target
+from .session_runtime import run_with_operation_browser
 
 
 def _filter_checklist_items(
@@ -230,21 +231,22 @@ def run_nikke_batch_download(
         snapshot = healthcheck_snapshot or load_healthcheck_snapshot()
         if function_id_targets is not None and function_id_targets != snapshot.function_id_targets:
             raise ValueError("下載詞條設定與共用健檢名單不同")
-        result = run_coro_sync(
-            functools.partial(
-                session_runner or run_with_session_context,
-                state,
-                functools.partial(
-                    _batch_download_with_ctx,
-                    checklist_items=snapshot.checklist_items,
-                    function_id_targets=snapshot.function_id_targets,
-                    healthcheck_snapshot=snapshot,
-                    target_member_id=target_member_id,
-                    **({"expected_member_route": expected_member_route} if expected_member_route is not None else {}),
-                    **({'output_dir': output_dir} if output_dir is not None else {}),
-                ),
-            )
+        handler = functools.partial(
+            _batch_download_with_ctx,
+            checklist_items=snapshot.checklist_items,
+            function_id_targets=snapshot.function_id_targets,
+            healthcheck_snapshot=snapshot,
+            target_member_id=target_member_id,
+            **({"expected_member_route": expected_member_route} if expected_member_route is not None else {}),
+            **({"output_dir": output_dir} if output_dir is not None else {}),
         )
+        if session_runner is not None:
+            result = run_coro_sync(functools.partial(session_runner, state, handler))
+        else:
+            result = run_with_operation_browser(
+                state, handler,
+                fallback=lambda: run_coro_sync(functools.partial(run_with_session_context, state, handler)),
+            )
     except Exception as exc:  # noqa: BLE001
         log_exc(exc)
         return JobResult(ok=False, message=str(exc))

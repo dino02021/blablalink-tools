@@ -126,3 +126,68 @@ def test_live_union_mismatch_fails_before_sheet_or_roster(monkeypatch):
             SimpleNamespace(), [], {}, object(), target_member_id="member-1",
             expected_member_route=("union-b", "sheet-b"),
         ))
+
+
+def test_changed_alliance_is_rejected_before_upload_reads(monkeypatch):
+    from lib.jobs import nikke_upload as upload
+
+    monkeypatch.setattr(upload, "resolve_character_sheet_for_account",
+                        lambda *args, **kwargs: ("union-new", "sheet-b", "Union B"))
+    monkeypatch.setattr(upload, "_resolve_files",
+                        lambda *args, **kwargs: pytest.fail("must not open upload files"))
+    result = upload.run_nikke_upload("account-b", sheet_id="sheet-b", expected_union_id="union-b")
+    assert not result.ok
+    assert "alliance changed" in result.message
+
+
+def test_scoped_browser_reuses_process_but_not_context_or_session(monkeypatch):
+    import playwright.async_api
+    from lib.jobs.session_runtime import reuse_browser_for_operation, run_with_operation_browser
+
+    events = []
+    contexts = []
+
+    class Context:
+        async def close(self):
+            events.append("close-context")
+
+    class Browser:
+        def is_connected(self):
+            return True
+
+        async def new_context(self, *, storage_state):
+            events.append(("new-context", storage_state))
+            context = Context()
+            contexts.append(context)
+            return context
+
+        async def close(self):
+            events.append("close-browser")
+
+    async def launch(*, headless):
+        assert headless
+        events.append("launch")
+        return Browser()
+
+    async def stop():
+        events.append("stop")
+
+    async def start():
+        return SimpleNamespace(chromium=SimpleNamespace(launch=launch), stop=stop)
+
+    async def inspect(context):
+        return context
+
+    def fallback():
+        return "legacy"
+
+    monkeypatch.setattr(playwright.async_api, "async_playwright", lambda: SimpleNamespace(start=start))
+    state1, state2 = {"cookies": ["test-A"]}, {"cookies": ["test-B"]}
+    with reuse_browser_for_operation():
+        first = run_with_operation_browser(state1, inspect, fallback=fallback)
+        second = run_with_operation_browser(state2, inspect, fallback=fallback)
+        assert first is not second
+        assert contexts == [first, second]
+    assert events == ["launch", ("new-context", state1), "close-context",
+                      ("new-context", state2), "close-context", "close-browser", "stop"]
+    assert run_with_operation_browser(state2, inspect, fallback=fallback) == "legacy"

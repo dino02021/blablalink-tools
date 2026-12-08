@@ -22,6 +22,7 @@ from ..log import log_exc, log_msg
 from ..utils import load_session, run_with_session_context
 from .common import JobResult, resolve_account, run_coro_sync
 from .nikke_timing import nikke_phase
+from .session_runtime import run_with_operation_browser
 
 
 def _find_character_sheet_by_sheet_id(sheet_id: str) -> Tuple[str, str]:
@@ -99,8 +100,10 @@ def resolve_character_sheet_for_account(
         return info
 
     try:
-        union_id, _intl_open_id, _nikke_area_id = run_coro_sync(
-            functools.partial(run_with_session_context, state, resolve_with_roster if expected_roster else fetch_union_info)
+        handler = resolve_with_roster if expected_roster else fetch_union_info
+        union_id, _intl_open_id, _nikke_area_id = run_with_operation_browser(
+            state, handler,
+            fallback=lambda: run_coro_sync(functools.partial(run_with_session_context, state, handler)),
         )
     except Exception as exc:  # noqa: BLE001
         raise ValueError(str(exc)) from exc
@@ -130,6 +133,7 @@ def run_nikke_upload(
     expected_members: List[Dict[str, Any]] | None = None,
     *,
     expected_roster: tuple[str, str] | None = None,
+    expected_union_id: str | None = None,
 ) -> JobResult:
     try:
         with nikke_phase("validate_upload_target"):
@@ -137,6 +141,8 @@ def run_nikke_upload(
                 account, sheet_id=sheet_id,
                 **({"expected_roster": expected_roster} if expected_roster is not None else {}),
             )
+            if expected_union_id is not None and union_id != expected_union_id:
+                raise ValueError("Live alliance changed before the member upload")
     except ValueError as exc:
         return JobResult(ok=False, message=str(exc))
 
