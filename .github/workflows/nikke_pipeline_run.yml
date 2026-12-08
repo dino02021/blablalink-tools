@@ -40,10 +40,12 @@ on:
 jobs:
   nikke_batch_pipeline:
     runs-on: ubuntu-latest
-    env:
-      BLABLALINK_CLOUD_DATA_REPO: dino02021/BlaBlaLinkTool-data
-      BLABLALINK_CLOUD_DATA_BRANCH: main
-      BLABLALINK_CLOUD_DATA_TOKEN: ${{ secrets.BLABLALINK_CLOUD_DATA_TOKEN }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - name: Pin Playwright for training only
@@ -66,96 +68,52 @@ jobs:
           python-version: "3.11"
           cache: pip
           cache-dependency-path: .github/runtime/nikke_actions_requirements.txt
-      - name: Restore Playwright Chromium
-        uses: actions/cache@v4
+      - name: Restore production browser cache without saving
+        uses: actions/cache/restore@v4
         id: chromium
         with:
           path: ~/.cache/ms-playwright
-          # Keep the browser cache separate whenever the training dependency pin changes.
           key: blablalink-sync-playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/runtime/nikke_actions_requirements.txt') }}
-      - name: Install runtime
-        env:
-          CHROMIUM_CACHE_HIT: ${{ steps.chromium.outputs.cache-hit }}
+      - name: Time the original pip install
         run: |
-          python -m pip install -r .github/runtime/nikke_actions_requirements.txt
-          if [ "$CHROMIUM_CACHE_HIT" != "true" ]; then
-            python -m playwright install chromium
+          /usr/bin/time -f 'INSTALL_PIP=%e' python -m pip install -r .github/runtime/nikke_actions_requirements.txt
+      - name: Check exact warm cache and compare cold browser installs
+        shell: bash
+        env:
+          TRIAL: ${{ matrix.trial }}
+          CACHE_HIT: ${{ steps.chromium.outputs.cache-hit }}
+        run: |
+          set -eu
+          echo "CACHE_HIT=$CACHE_HIT"
+          smoke() {
+            python - <<'PYSMOKE'
+          import asyncio, json
+          from lib.jobs.session_runtime import PlaywrightSessionRuntime
+          from playwright.async_api import async_playwright
+          async def main():
+              async with async_playwright() as pw:
+                  browser = await pw.chromium.launch(headless=True)
+                  page = await browser.new_page()
+                  await page.goto("data:text/html,<title>runtime-ok</title>")
+                  assert await page.title() == "runtime-ok"
+                  await browser.close()
+              print("HEADLESS_SMOKE=passed")
+          asyncio.run(main())
+          PYSMOKE
+          }
+          if [ "$CACHE_HIT" = "true" ]; then
+            smoke
           fi
-      - name: Prepare runtime directories
-        shell: bash
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          mkdir -p "$SETTINGS_DIR"
-      - name: Restore session file
-        shell: bash
-        env:
-          BLABLALINK_SESSIONS_JSON: ${{ secrets.BLABLALINK_SESSIONS_JSON }}
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          printf '%s' "$BLABLALINK_SESSIONS_JSON" > "$SETTINGS_DIR/sessions.json"
-      - name: Restore union account map
-        if: ${{ inputs.scope == 'all' }}
-        shell: bash
-        env:
-          BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          SETTINGS_DIR="$SETTINGS_DIR" python - <<'PY'
-          import base64
-          import json
-          import os
-          from pathlib import Path
-
-          raw = os.environ.get("BLABLALINK_UNION_ACCOUNT_MAP_JSON", "").strip()
-          if not raw:
-              raise SystemExit("Missing BLABLALINK_UNION_ACCOUNT_MAP_JSON")
-
-          try:
-              data = json.loads(raw)
-          except Exception:
-              data = json.loads(base64.b64decode(raw.encode("utf-8"), validate=True).decode("utf-8"))
-
-          path = Path(os.environ["SETTINGS_DIR"]) / "union_account_map.json"
-          path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-          PY
-      - name: Restore nikke sheet mapping
-        shell: bash
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          cp ".github/runtime/nikke_google_sheets_id.json" "$SETTINGS_DIR/google_sheets_id.json"
-      - name: Restore Google credentials file
-        shell: bash
-        env:
-          BLABLALINK_GOOGLE_CREDENTIALS_JSON: ${{ secrets.BLABLALINK_GOOGLE_CREDENTIALS_JSON }}
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          printf '%s' "$BLABLALINK_GOOGLE_CREDENTIALS_JSON" > "$SETTINGS_DIR/service_account.json"
-      - name: Run Nikke pipeline
-        shell: bash
-        env:
-          BLABLALINK_DEFAULT_ACCOUNT: ${{ secrets.BLABLALINK_DEFAULT_ACCOUNT }}
-          BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
-          BLABLALINK_NIKKE_PHASE_LOG: "1"
-          BLABLALINK_NIKKE_PARALLEL_PROFILE: ${{ secrets.BLABLALINK_NIKKE_PARALLEL_PROFILE }}
-          VERIFY_PARALLEL_READ: ${{ inputs.verify_parallel_read }}
-          ACCOUNT: ${{ inputs.account }}
-          SCOPE: ${{ inputs.scope }}
-          MEMBER_ID: ${{ inputs.member_id }}
-        run: |
-          if [ "$VERIFY_PARALLEL_READ" = "true" ]; then
-            if [ "$SCOPE" != "all" ] || [ -n "$ACCOUNT" ] || [ -n "$MEMBER_ID" ]; then
-              echo "Read-only parity verification requires all accounts and no overrides" >&2
-              exit 1
-            fi
-            python -m lib.jobs.nikke_parallel_read --verify
-            exit $?
+          if [ "$((TRIAL % 2))" -eq 0 ]; then
+            order="shell full"
+          else
+            order="full shell"
           fi
-          if [ -z "$SCOPE" ]; then SCOPE="all"; fi
-          if [ "$SCOPE" = "single" ] && [ -z "$ACCOUNT" ]; then ACCOUNT="$BLABLALINK_DEFAULT_ACCOUNT"; fi
-          if [ "$SCOPE" = "single" ] && [ -z "$ACCOUNT" ]; then
-            echo "Missing account" >&2
-            exit 1
-          fi
-          MEMBER_ARGS=()
-          if [ -n "$MEMBER_ID" ]; then MEMBER_ARGS+=(--member-id "$MEMBER_ID"); fi
-          python -m lib.cli.run_job nikke-pipeline --scope "$SCOPE" --account "$ACCOUNT" "${MEMBER_ARGS[@]}"
+          for mode in $order; do
+            export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/pw-$mode"
+            opt=()
+            if [ "$mode" = shell ]; then opt+=(--only-shell); fi
+            /usr/bin/time -f "INSTALL_BROWSER_$mode=%e" python -m playwright install chromium "${opt[@]}"
+            du -sm "$PLAYWRIGHT_BROWSERS_PATH"
+            smoke
+          done
