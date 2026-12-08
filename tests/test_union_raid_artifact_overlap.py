@@ -179,3 +179,56 @@ def test_explicit_historical_scope_keeps_sequential_reads(game, monkeypatch):
     assert result.ok
     assert game["peak"] == 1
     assert game["finished"] == ["one", "two"]
+
+
+@pytest.mark.parametrize("status", ["ok", "stale", "failed", "wrong_download"])
+def test_second_roster_overlaps_first_upload_without_moving_any_writes(game, monkeypatch, status):
+    monkeypatch.setenv("BLABLALINK_RAID_PARALLEL_DOWNLOADS", "1")
+    monkeypatch.setenv("BLABLALINK_RAID_PREFETCH_ROSTER", "1")
+    kicked = Event()
+    events = []
+    if status == "wrong_download":
+        game["remap"]["two"] = "11"
+    elif status == "stale":
+        def fake_prefetch(*_):
+            kicked.set()
+            return -100, ("22", [{"uid": "fixture"}])
+        monkeypatch.setattr(pipeline, "_isolated_raid_roster", fake_prefetch)
+
+    def read(account, union_id):
+        assert account == "two" and union_id == "22"
+        kicked.set()
+        if status == "failed":
+            raise RuntimeError("fixture read failed")
+        return union_id, [{"uid": "fixture"}]
+
+    def write(account, month, data_path, **kwargs):
+        events.append(account)
+        if account == "one":
+            assert kwargs == {}
+            if status != "wrong_download":
+                assert kicked.wait(2), "second roster did not start while first upload was active"
+        elif status == "ok":
+            assert kwargs == {"prefetched_roster": ("22", [{"uid": "fixture"}])}
+        else:
+            assert kwargs == {}, "failed or stale speculative data must never reach upload"
+        return JobResult(ok=True, stats={"web_ok": True}, outputs={"sheet_id": account})
+
+    monkeypatch.setattr(pipeline, "prefetch_union_raid_roster", read)
+    monkeypatch.setattr(pipeline, "run_union_raid_upload", write)
+    monkeypatch.setattr(pipeline, "_resolve_raid_plan_sheet_id", lambda result: result.outputs["sheet_id"])
+    monkeypatch.setattr(pipeline, "run_raid_plan_web_app", lambda sheet: JobResult(ok=True))
+    result = pipeline.run_union_raid_pipeline(mode="full", scope="all", month="2026/12")
+    assert events == (["one"] if status == "wrong_download" else ["one", "two"])
+    assert result.ok == (status != "wrong_download")
+    if status == "wrong_download":
+        assert not kicked.is_set()
+
+
+def test_only_well_formed_matching_roster_reused():
+    from lib.jobs.union_raid_upload import _matching_raid_roster
+
+    expected = [{"uid": "example"}]
+    assert _matching_raid_roster(("22", expected), "22") is expected
+    for malformed in [None, ("11", expected), ("22", []), ("22", ["example"])]:
+        assert _matching_raid_roster(malformed, "22") == []

@@ -21,7 +21,9 @@ from .nikke_upload import resolve_character_sheet_target
 from .union_raid_download import run_union_raid_download
 from .union_raid_session import reuse_raid_browser
 from ..google_sheets.auth import reuse_gspread_client_for_operation
-from .union_raid_upload import resolve_latest_union_upload_month, run_union_raid_upload
+from .union_raid_upload import (
+    prefetch_union_raid_roster, resolve_latest_union_upload_month, run_union_raid_upload,
+)
 
 
 def _clean_union_account_map(raw: Any) -> List[Dict[str, str]]:
@@ -282,6 +284,16 @@ def _isolated_raid_download(index: int, slug: str, season_id: str, expected_unio
         return _timed_raid_download(index, slug, season_id, expected_union)
 
 
+def _isolated_raid_roster(slug: str, union_id: str, download):
+    # Never issue simultaneous requests on the same authenticated account.
+    own_download = download.result()
+    if not own_download.ok or str(own_download.outputs.get("union_id") or "").strip() != union_id:
+        return None
+    with reuse_raid_browser():
+        outcome = prefetch_union_raid_roster(slug, union_id)
+        return (perf_counter(), outcome) if outcome is not None else None
+
+
 def _run_union_raid_pipeline(
     downloads: ExitStack,
     mode: str = "download",
@@ -322,6 +334,11 @@ def _run_union_raid_pipeline(
         and "" not in expected_unions
     )
     futures = {}
+    roster_future = None
+    prefetch_roster = (
+        parallel and mode_text == "full"
+        and os.getenv("BLABLALINK_RAID_PREFETCH_ROSTER") == "1"
+    )
     if parallel:
         executor = downloads.enter_context(ThreadPoolExecutor(max_workers=2, thread_name_prefix="raid-read"))
         futures = {
@@ -405,11 +422,26 @@ def _run_union_raid_pipeline(
                 results.append(entry)
                 continue
 
+        upload_options = {}
+        if prefetch_roster and account_index == 1:
+            second = accounts[1]
+            roster_future = executor.submit(
+                _isolated_raid_roster, second, metadata[second]["union_id"], futures[second],
+            )
+        if account_index == 2 and roster_future is not None:
+            try:
+                preload = roster_future.result()
+            except Exception:  # Preserve the ordinary per-account roster read.
+                preload = None
+            # If a slow write/ACK consumed the useful window, re-read normally.
+            if preload is not None and 0 <= perf_counter() - preload[0] <= 30:
+                upload_options["prefetched_roster"] = preload[1]
         with _raid_timing(account_index, "upload"):
             upload_result = run_union_raid_upload(
                 account=slug,
                 month=month_value,
                 data_path=data_path,
+                **upload_options,
             )
         entry["resolved_month"] = month_value
         entry["upload"] = _serialize_result(upload_result)

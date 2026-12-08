@@ -156,11 +156,41 @@ def resolve_latest_union_upload_month(
     return months[0]
 
 
+def _raid_roster_for_state(state):
+    return run_raid_request(
+        state, fetch_guild_members,
+        fallback=lambda: run_coro_sync(functools.partial(run_with_session_context, state, fetch_guild_members)),
+    )
+
+
+def _matching_raid_roster(result, expected_union: str) -> List[Dict[str, Any]]:
+    if not expected_union or not isinstance(result, tuple) or len(result) != 2:
+        return []
+    guild_id, members = result
+    if str(guild_id or "").strip() != expected_union or not isinstance(members, list):
+        return []
+    if not members or any(not isinstance(row, dict) for row in members):
+        return []
+    return members
+
+
+def prefetch_union_raid_roster(account: str, expected_union: str):
+    state = load_session(account)
+    if not state:
+        return None
+    try:
+        outcome = _raid_roster_for_state(state)
+    except Exception:  # An optional speculative read cannot cause a write.
+        return None
+    return outcome if _matching_raid_roster(outcome, expected_union) else None
+
+
 def run_union_raid_upload(
     account: str | None = None,
     month: str | None = None,
     data_path: str | Path | None = None,
     sheet_id: str | None = None,
+    *, prefetched_roster=None,
 ) -> JobResult:
     slug = resolve_account(account)
     if not slug:
@@ -198,12 +228,10 @@ def run_union_raid_upload(
 
     raid_plan_receipt: Dict[str, str] = {}
     try:
-        _guild_id, fetched_members = run_raid_request(
-            state,
-            fetch_guild_members,
-            fallback=lambda: run_coro_sync(functools.partial(run_with_session_context, state, fetch_guild_members)),
-        )
-        guild_members = fetched_members if isinstance(fetched_members, list) else []
+        guild_members = _matching_raid_roster(prefetched_roster, union_id)
+        if not guild_members:
+            _guild_id, fetched_members = _raid_roster_for_state(state)
+            guild_members = fetched_members if isinstance(fetched_members, list) else []
         if not guild_members:
             return JobResult(ok=False, message="抓不到公會成員資料")
 
