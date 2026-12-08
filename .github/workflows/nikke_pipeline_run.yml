@@ -1,157 +1,45 @@
 name: nikke_pipeline
-
 on:
   workflow_dispatch:
-    inputs:
-      scheduler_source:
-        description: "Optional scheduler source"
-        required: false
-        type: string
-      scheduler_job_name:
-        description: "Optional scheduler job name"
-        required: false
-        type: string
-      scheduler_fire_time:
-        description: "Optional scheduler fire time"
-        required: false
-        type: string
-      scope:
-        description: "Account scope"
-        required: true
-        type: choice
-        default: all
-        options:
-          - single
-          - all
-      account:
-        description: "Override account slug"
-        required: false
-        type: string
-      verify_parallel_read:
-        description: "Verify serial and parallel reading only; never upload or notify"
-        required: false
-        default: false
-        type: boolean
-      member_id:
-        description: "Optional BlaBla member ID; limits the upload to one member"
-        required: false
-        type: string
 
-      member_sheet_id:
-        description: "Exact authoritative training spreadsheet for the targeted member"
-        required: false
-        type: string
+permissions:
+  contents: read
 
 jobs:
-  nikke_batch_pipeline:
+  seed_lean:
     runs-on: ubuntu-latest
-    env:
-      BLABLALINK_CLOUD_DATA_REPO: dino02021/BlaBlaLinkTool-data
-      BLABLALINK_CLOUD_DATA_BRANCH: main
-      BLABLALINK_CLOUD_DATA_TOKEN: ${{ secrets.BLABLALINK_CLOUD_DATA_TOKEN }}
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Generate training-only runtime pins
-        shell: bash
         run: python3 .github/runtime/nikke_training_requirements.py
       - uses: actions/setup-python@v5
         id: python
         with:
           python-version: "3.11"
       - name: Identify runner image
-        id: runtime_image
+        id: image
         shell: bash
         run: echo "os=${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
-      - name: Restore ready-to-run training dependencies
+      - name: Prepare ready runtime cache
         uses: actions/cache@v4
         id: runtime
         with:
           path: |
             ${{ runner.temp }}/blablalink-training-runtime/python
             ${{ runner.temp }}/blablalink-training-runtime/chromium
-          key: blablalink-training-runtime-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.runtime_image.outputs.os }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('.github/runtime/nikke_actions_requirements.txt', '.github/runtime/nikke_training_runtime.sh') }}
-      - name: Prepare training runtime
-        shell: bash
+          key: offline-training-runtime-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.os }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('.github/runtime/nikke_actions_requirements.txt', '.github/runtime/nikke_training_runtime.sh') }}
+      - name: Prepare runtime with production candidate script
         env:
           RUNTIME_CACHE_HIT: ${{ steps.runtime.outputs.cache-hit }}
-        run: bash .github/runtime/nikke_training_runtime.sh
-      - name: Prepare runtime directories
-        shell: bash
         run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          mkdir -p "$SETTINGS_DIR"
-      - name: Restore session file
-        shell: bash
-        env:
-          BLABLALINK_SESSIONS_JSON: ${{ secrets.BLABLALINK_SESSIONS_JSON }}
+          echo "cached=$RUNTIME_CACHE_HIT"
+          time bash .github/runtime/nikke_training_runtime.sh
+      - name: Verify training CLI and functional headless Chromium
         run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          printf '%s' "$BLABLALINK_SESSIONS_JSON" > "$SETTINGS_DIR/sessions.json"
-      - name: Restore union account map
-        if: ${{ inputs.scope == 'all' }}
-        shell: bash
-        env:
-          BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          SETTINGS_DIR="$SETTINGS_DIR" python - <<'PY'
-          import base64
-          import json
-          import os
-          from pathlib import Path
-
-          raw = os.environ.get("BLABLALINK_UNION_ACCOUNT_MAP_JSON", "").strip()
-          if not raw:
-              raise SystemExit("Missing BLABLALINK_UNION_ACCOUNT_MAP_JSON")
-
-          try:
-              data = json.loads(raw)
-          except Exception:
-              data = json.loads(base64.b64decode(raw.encode("utf-8"), validate=True).decode("utf-8"))
-
-          path = Path(os.environ["SETTINGS_DIR"]) / "union_account_map.json"
-          path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-          PY
-      - name: Restore nikke sheet mapping
-        shell: bash
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          cp ".github/runtime/nikke_google_sheets_id.json" "$SETTINGS_DIR/google_sheets_id.json"
-      - name: Restore Google credentials file
-        shell: bash
-        env:
-          BLABLALINK_GOOGLE_CREDENTIALS_JSON: ${{ secrets.BLABLALINK_GOOGLE_CREDENTIALS_JSON }}
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          printf '%s' "$BLABLALINK_GOOGLE_CREDENTIALS_JSON" > "$SETTINGS_DIR/service_account.json"
-      - name: Run Nikke pipeline
-        shell: bash
-        env:
-          BLABLALINK_DEFAULT_ACCOUNT: ${{ secrets.BLABLALINK_DEFAULT_ACCOUNT }}
-          BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
-          BLABLALINK_NIKKE_PHASE_LOG: "1"
-          BLABLALINK_NIKKE_PARALLEL_PROFILE: ${{ secrets.BLABLALINK_NIKKE_PARALLEL_PROFILE }}
-          VERIFY_PARALLEL_READ: ${{ inputs.verify_parallel_read }}
-          ACCOUNT: ${{ inputs.account }}
-          SCOPE: ${{ inputs.scope }}
-          MEMBER_ID: ${{ inputs.member_id }}
-          MEMBER_SHEET_ID: ${{ inputs.member_sheet_id }}
-        run: |
-          if [ "$VERIFY_PARALLEL_READ" = "true" ]; then
-            if [ "$SCOPE" != "all" ] || [ -n "$ACCOUNT" ] || [ -n "$MEMBER_ID" ] || [ -n "$MEMBER_SHEET_ID" ]; then
-              echo "Read-only parity verification requires all accounts and no overrides" >&2
-              exit 1
-            fi
-            python -m lib.jobs.nikke_parallel_read --verify
-            exit $?
-          fi
-          if [ -z "$SCOPE" ]; then SCOPE="all"; fi
-          if [ "$SCOPE" = "single" ] && [ -z "$ACCOUNT" ]; then ACCOUNT="$BLABLALINK_DEFAULT_ACCOUNT"; fi
-          if [ "$SCOPE" = "single" ] && [ -z "$ACCOUNT" ]; then
-            echo "Missing account" >&2
-            exit 1
-          fi
-          MEMBER_ARGS=()
-          if [ -n "$MEMBER_ID" ]; then MEMBER_ARGS+=(--member-id "$MEMBER_ID"); fi
-          if [ -n "$MEMBER_SHEET_ID" ]; then MEMBER_ARGS+=(--member-sheet-id "$MEMBER_SHEET_ID"); fi
-          python -m lib.cli.run_job nikke-pipeline --scope "$SCOPE" --account "$ACCOUNT" "${MEMBER_ARGS[@]}"
+          python -m lib.cli.run_job nikke-pipeline --help >/dev/null
+          python benchmarks/training_runtime_smoke.py
+      - name: Benchmark full versus lean from same wheel cache
+        run: python benchmarks/training_runtime_install_ab.py
