@@ -1,6 +1,8 @@
+import asyncio
 from contextlib import contextmanager
+from types import SimpleNamespace
 
-from lib.jobs import nikke_pipeline, nikke_timing
+from lib.jobs import nikke_parallel_read, nikke_pipeline, nikke_timing
 from lib.jobs.common import JobResult
 
 
@@ -66,3 +68,34 @@ def test_phase_logging_is_opt_in_and_contains_only_label_ordinal_elapsed(monkeyp
     with nikke_timing.nikke_phase("write", 2):
         pass
     assert captured == ["nikke_timing stage=write account_index=2 seconds=1.250"]
+
+
+def test_guarded_worker_logs_only_allowlisted_numeric_phases(monkeypatch, tmp_path):
+    reported = []
+    monkeypatch.setenv("BLABLALINK_NIKKE_PHASE_LOG", "1")
+    monkeypatch.setattr(nikke_timing, "log_msg", reported.append)
+    monkeypatch.setattr(nikke_parallel_read, "log_msg", reported.append)
+
+    async def in_browser(state, handler):
+        assert state == "private-state"
+        return await handler(SimpleNamespace(request=object()))
+
+    def download(**kwargs):
+        async def handler(_):
+            with nikke_timing.nikke_phase("serial_members"):
+                pass
+            with nikke_timing.nikke_phase("private-identifier"):
+                pass
+            return JobResult(ok=True, outputs={"files": ["unchanged"]})
+        return asyncio.run(kwargs["session_runner"]("private-state", handler))
+
+    monkeypatch.setattr(nikke_parallel_read, "run_with_session_context", in_browser)
+    monkeypatch.setattr(nikke_parallel_read, "run_nikke_batch_download", download)
+    result, reasons = nikke_parallel_read._download_worker("private-account", object(), tmp_path, object())
+    assert result.ok and not reasons and not reported
+    nikke_parallel_read._report_worker_phases(result, 2, "parallel")
+    assert result.outputs == {"files": ["unchanged"]}
+    assert {line.split("phase=")[1].split()[0] for line in reported} == {
+        "worker", "browser_session", "handler", "serial_members", "browser_overhead",
+    }
+    assert all("private" not in line and "account_index=2" in line for line in reported)

@@ -26,6 +26,7 @@ from ..log import log_msg
 from ..utils import run_with_session_context
 from .common import JobResult
 from .nikke_batch_download import run_nikke_batch_download
+from .nikke_timing import capture_nikke_phases, nikke_phase
 from .nikke_upload import resolve_character_sheet_target
 
 
@@ -109,6 +110,24 @@ def _report_request_profile(result, account_index, stage):
                 f"count={count} gate_s={gate_seconds:.3f} network_s={remote_seconds:.3f}")
 
 
+_WORKER_PHASES = ("worker", "browser_session", "handler", "lookup_download_account",
+                  "download_sheet_preflight", "fetch_roster", "serial_members")
+
+
+def _report_worker_phases(result, account_index, stage):
+    phases = result.outputs.pop("_worker_phases", None)
+    if not phases:
+        return
+    for phase in _WORKER_PHASES:
+        if phase in phases:
+            log_msg(f"nikke_worker stage={stage} account_index={account_index} "
+                    f"phase={phase} seconds={phases[phase]:.3f}")
+    if "browser_session" in phases and "handler" in phases:
+        overhead = max(0.0, phases["browser_session"] - phases["handler"])
+        log_msg(f"nikke_worker stage={stage} account_index={account_index} "
+                f"phase=browser_overhead seconds={overhead:.3f}")
+
+
 class _ObservedRequests:
     def __init__(self, original, gate, reasons, profile=None):
         self.original = original
@@ -146,18 +165,21 @@ class _ObservedRequests:
 def _download_worker(account, snapshot, output_dir, gate):
     reasons = {}
     profile = {} if os.getenv("BLABLALINK_NIKKE_PHASE_LOG") == "1" else None
+    phases = {} if profile is not None else None
 
     async def runner(state, handler):
         async def wrap(ctx):
             # Training download's session handler only uses the request API.
             class Context:
                 request = _ObservedRequests(ctx.request, gate, reasons, profile)
-            return await handler(Context())
-        return await run_with_session_context(state, wrap)
+            with nikke_phase("handler"):
+                return await handler(Context())
+        with nikke_phase("browser_session"):
+            return await run_with_session_context(state, wrap)
 
     # Child processes are isolated. Keep speculative diagnostics out of public
     # Action logs; only the parent emits count/time/verdict records.
-    with patch.object(project_log, "log", lambda _line: None):
+    with patch.object(project_log, "log", lambda _line: None), capture_nikke_phases(phases), nikke_phase("worker"):
         result = run_nikke_batch_download(
             account=account,
             healthcheck_snapshot=snapshot,
@@ -166,6 +188,8 @@ def _download_worker(account, snapshot, output_dir, gate):
         )
     if profile:
         result.outputs["_request_profile"] = profile
+    if phases:
+        result.outputs["_worker_phases"] = phases
     return result, reasons
 
 
@@ -291,6 +315,7 @@ def _gather(accounts, snapshot, parent, parallel, stage):
             time.sleep(max(0.0, gate.next_start.value - time.monotonic()))
     for index, (result, _) in enumerate(readings, 1):
         _report_request_profile(result, index, stage)
+        _report_worker_phases(result, index, stage)
     return readings, folders, time.perf_counter() - started, throttled
 
 
