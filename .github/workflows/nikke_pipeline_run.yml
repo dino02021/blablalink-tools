@@ -41,6 +41,11 @@ on:
         description: "Exact authoritative training spreadsheet for the targeted member"
         required: false
         type: string
+      require_member_report_receipt:
+        description: "Require an exact single-member training and report-stage receipt"
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   nikke_batch_pipeline:
@@ -125,6 +130,7 @@ jobs:
           SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
           printf '%s' "$BLABLALINK_GOOGLE_CREDENTIALS_JSON" > "$SETTINGS_DIR/service_account.json"
       - name: Run Nikke pipeline
+        id: nikke
         shell: bash
         env:
           BLABLALINK_DEFAULT_ACCOUNT: ${{ secrets.BLABLALINK_DEFAULT_ACCOUNT }}
@@ -136,7 +142,12 @@ jobs:
           SCOPE: ${{ inputs.scope }}
           MEMBER_ID: ${{ inputs.member_id }}
           MEMBER_SHEET_ID: ${{ inputs.member_sheet_id }}
+          REQUIRE_MEMBER_REPORT_RECEIPT: ${{ inputs.require_member_report_receipt }}
         run: |
+          if [ "$REQUIRE_MEMBER_REPORT_RECEIPT" = "true" ] && { [ "$SCOPE" != "all" ] || [ -n "$ACCOUNT" ] || [ -z "$MEMBER_ID" ] || [ -z "$MEMBER_SHEET_ID" ] || [ "$VERIFY_PARALLEL_READ" = "true" ]; }; then
+            echo "A verified member route is required for the member report receipt" >&2
+            exit 1
+          fi
           if [ "$VERIFY_PARALLEL_READ" = "true" ]; then
             if [ "$SCOPE" != "all" ] || [ -n "$ACCOUNT" ] || [ -n "$MEMBER_ID" ] || [ -n "$MEMBER_SHEET_ID" ]; then
               echo "Read-only parity verification requires all accounts and no overrides" >&2
@@ -154,4 +165,11 @@ jobs:
           MEMBER_ARGS=()
           if [ -n "$MEMBER_ID" ]; then MEMBER_ARGS+=(--member-id "$MEMBER_ID"); fi
           if [ -n "$MEMBER_SHEET_ID" ]; then MEMBER_ARGS+=(--member-sheet-id "$MEMBER_SHEET_ID"); fi
+          if [ "$REQUIRE_MEMBER_REPORT_RECEIPT" = "true" ]; then MEMBER_ARGS+=(--require-member-report-receipt); fi
           python -m lib.cli.run_job nikke-pipeline --scope "$SCOPE" --account "$ACCOUNT" "${MEMBER_ARGS[@]}"
+      - name: Member training verified - report already rebuilt
+        if: inputs.require_member_report_receipt && steps.nikke.outputs.member_report_state == 'already_updated'
+        run: echo "Member training and report verified"
+      - name: Member training verified - report rebuild needed
+        if: inputs.require_member_report_receipt && steps.nikke.outputs.member_report_state == 'rebuild_needed'
+        run: echo "Member training verified; report should be rebuilt once"

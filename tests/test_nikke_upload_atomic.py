@@ -486,3 +486,37 @@ def test_dual_element_roles_do_not_double_count_or_hide_conflicting_baselines(pi
     else:
         assert pipeline.grids["角色練度_變化"][3][1 + 13 * 12] == "+6"
         assert len(pipeline.bodies) == 1
+
+
+def test_member_receipt_checks_commit_then_handles_unchanged_without_second_write(pipeline, monkeypatch):
+    snapshot = gui.load_healthcheck_snapshot()
+    pipeline.phase = "download"
+    selected = download.run_nikke_batch_download(
+        account="account", healthcheck_snapshot=snapshot, target_member_id="id00",
+        expected_member_route=("guild", "target"),
+    )
+    assert selected.ok and len(selected.outputs["files"]) == 1
+    acks = []
+
+    def verify_ack(items, **kw):
+        assert len(pipeline.bodies) == 1
+        assert kw == {"spreadsheet_id": "target", "require_training_report_receipt": True}
+        acks.append(items)
+        return "already_updated"
+
+    monkeypatch.setattr(helpers, "_notify_web_app_batch", verify_ack)
+    pipeline.phase = "upload"
+    def apply():
+        return upload.run_nikke_upload(
+            account="account", sheet_id="target", expected_union_id="guild",
+            healthcheck_snapshot=snapshot, files=selected.outputs["files"],
+            expected_members=selected.outputs["expected_members"],
+            require_training_report_receipt=True,
+        )
+
+    changed = apply()
+    assert changed.ok and changed.outputs["_member_report_state"] == "already_updated"
+    assert len(acks) == 1
+    unchanged = apply()
+    assert unchanged.ok and unchanged.outputs["_member_report_state"] == "rebuild_needed"
+    assert len(acks) == 1 and len(pipeline.bodies) == 1

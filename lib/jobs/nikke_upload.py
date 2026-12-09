@@ -21,6 +21,7 @@ from ..healthcheck_config import (
 from ..log import log_exc, log_msg
 from ..utils import load_session, run_with_session_context
 from .common import JobResult, resolve_account, run_coro_sync
+from .nikke_receipt import REBUILD_NEEDED
 from .nikke_timing import nikke_phase
 from .session_runtime import run_with_operation_browser
 
@@ -134,7 +135,13 @@ def run_nikke_upload(
     *,
     expected_roster: tuple[str, str] | None = None,
     expected_union_id: str | None = None,
+    require_training_report_receipt: bool = False,
 ) -> JobResult:
+    if require_training_report_receipt and not (
+        str(sheet_id or "").strip() and str(expected_union_id or "").strip() and expected_members and len(expected_members) == 1
+    ):
+        return JobResult(ok=False, message="A verified single-member route is required for a report receipt")
+    proof = None
     try:
         with nikke_phase("validate_upload_target"):
             union_id, target_sheet_id, target_sheet_name = resolve_character_sheet_for_account(
@@ -302,8 +309,14 @@ def run_nikke_upload(
         ok_count = total_count
         if notify_items:
             with nikke_phase("wait_for_healthcheck_ack"):
-                _notify_web_app_batch(notify_items, spreadsheet_id=target_sheet_id)
+                proof = _notify_web_app_batch(
+                    notify_items,
+                    spreadsheet_id=target_sheet_id,
+                    **({"require_training_report_receipt": True} if require_training_report_receipt else {}),
+                )
         else:
+            if require_training_report_receipt:
+                proof = REBUILD_NEEDED
             log_msg("web app notification skipped: no changed training cells")
     except Exception as exc:  # noqa: BLE001
         log_exc(exc)
@@ -320,6 +333,7 @@ def run_nikke_upload(
         "sheet_name": target_sheet_name,
         "union_id": union_id,
         "failed_files": failed_files,
+        **({"_member_report_state": proof} if require_training_report_receipt else {}),
     }
     return JobResult(
         ok=True,

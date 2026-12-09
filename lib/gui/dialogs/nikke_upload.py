@@ -696,18 +696,29 @@ def _notify_web_app_batch(
     items: List[Dict[str, Any]],
     kind: str = "training",
     spreadsheet_id: str | None = None,
-) -> None:
+    *,
+    require_training_report_receipt: bool = False,
+) -> str | None:
     target_spreadsheet_id = str(spreadsheet_id or "").strip()
+    if require_training_report_receipt and (kind != "training" or not items or not target_spreadsheet_id):
+        raise ValueError("A complete training batch is required for a report receipt")
     if not items or not target_spreadsheet_id:
-        return
+        return None
     if not WEB_APP_URL:
         raise RuntimeError("Web App URL 未設定，無法更新紅標")
     payload = {"spreadsheet_id": target_spreadsheet_id, "items": items, "kind": kind}
+    if require_training_report_receipt:
+        payload["include_training_report_receipt"] = True
     profile = kind == "training" and os.getenv("BLABLALINK_NIKKE_PHASE_LOG") == "1"
     if profile:
         payload["include_training_timings"] = True
     try:
         status, body = notify_web_app(WEB_APP_URL, payload)
+        proof = None
+        if require_training_report_receipt:
+            from ...jobs.nikke_receipt import read_training_report_receipt
+
+            proof = read_training_report_receipt(status, body, len(items))
         range_count = sum(len(item.get("ranges", [])) for item in items if isinstance(item, dict))
         response_summary = " ".join(str(body or "").split())
         if profile:
@@ -727,6 +738,7 @@ def _notify_web_app_batch(
             f"web app notification completed: status={status} kind={kind} "
             f"sheets={len(items)} ranges={range_count} response={response_summary}"
         )
+        return proof
     except Exception as exc:  # noqa: BLE001
         log_exc(exc)
         raise

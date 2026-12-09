@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+from pathlib import Path
 from typing import Callable
 
 from ..jobs.common import JobResult
 from ..jobs.nikke_batch_download import run_nikke_batch_download
 from ..jobs.nikke_pipeline import run_nikke_pipeline
+from ..jobs.nikke_receipt import REPORT_STATES
 from ..jobs.nikke_upload import run_nikke_upload
 from ..jobs.sync_upload import run_sync_upload
 from ..jobs.union_raid_download import run_union_raid_download
@@ -48,6 +51,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_nikke_pipeline.add_argument("--member-id", default="", help="Optional BlaBla member ID to update only one member.")
 
     p_nikke_pipeline.add_argument("--member-sheet-id", default="", help="Exact authoritative spreadsheet route for a member update.")
+    p_nikke_pipeline.add_argument("--require-member-report-receipt", action="store_true", help="Emit a verified member report disposition to GitHub Actions.")
 
     p_nikke_upload = sub.add_parser("nikke-upload", help="Upload Nikke data.")
     p_nikke_upload.add_argument("--account", default="", help="Account slug.")
@@ -94,6 +98,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
+    report_output = None
+    if args.command == "nikke-pipeline" and args.require_member_report_receipt:
+        dest = os.getenv("GITHUB_OUTPUT", "").strip()
+        if not dest:
+            parser.error("--require-member-report-receipt requires a GitHub Actions output file")
+        report_output = Path(dest)
+        if not report_output.is_file():
+            parser.error("GitHub Actions output file does not exist")
+
     fn: Callable[[], JobResult]
     if args.command == "union-raid-download":
         fn = lambda: run_union_raid_download(account=args.account, season_id=args.season or None)
@@ -120,6 +133,7 @@ def main(argv: list[str] | None = None) -> int:
             account=args.account or None,
             target_member_id=args.member_id or None,
             **({"target_member_sheet_id": args.member_sheet_id} if args.member_sheet_id else {}),
+            **({"require_training_report_receipt": True} if args.require_member_report_receipt else {}),
         )
     elif args.command == "nikke-upload":
         files = None
@@ -150,6 +164,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     result = fn()
+    if result.ok and report_output is not None:
+        state = result.outputs.get("_member_report_state")
+        if not isinstance(state, str) or state not in REPORT_STATES:
+            return _emit_result(JobResult(ok=False, message="No verified member report disposition"), args.as_json)
+        try:
+            with report_output.open("a", encoding="utf-8") as stream:
+                stream.write(f"member_report_state={state}\n")
+        except OSError:
+            return _emit_result(JobResult(ok=False, message="Could not save member completion proof"), args.as_json)
     return _emit_result(result, args.as_json)
 
 

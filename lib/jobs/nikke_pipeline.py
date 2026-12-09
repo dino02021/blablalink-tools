@@ -18,6 +18,7 @@ from ..healthcheck_config import load_healthcheck_snapshot
 from .common import JobResult, resolve_account
 from .nikke_batch_download import run_nikke_batch_download
 from .nikke_parallel_read import PROFILE_ENV, ReadCooldown, parse_profile, prepare_parallel_reads
+from .nikke_receipt import REPORT_STATES
 from .nikke_timing import nikke_phase
 from .nikke_upload import resolve_character_sheet_target, run_nikke_upload
 from .session_runtime import reuse_browser_for_operation
@@ -185,11 +186,14 @@ def run_nikke_pipeline(
     target_member_id: str | None = None,
     *,
     target_member_sheet_id: str | None = None,
+    require_training_report_receipt: bool = False,
 ) -> JobResult:
     with reuse_gspread_client_for_operation(), nikke_phase("complete_job"), ExitStack() as upload_scope:
         # Stage speculative data separately from legacy serial files and remove it
         # after all writes/ACKs. One failure invalidates the entire speculative set.
         target_sheet = str(target_member_sheet_id or "").strip()
+        if require_training_report_receipt and not target_sheet:
+            return JobResult(ok=False, message="A verified member spreadsheet is required for a report receipt")
         if target_sheet:
             if not str(target_member_id or "").strip() or (
                 str(scope or "").strip().lower() != "all" or str(account or "").strip()
@@ -201,7 +205,10 @@ def run_nikke_pipeline(
                 return JobResult(ok=False, message=str(exc))
             # Share Chromium, not the cookie contexts, across the two live checks.
             with reuse_browser_for_operation():
-                return _run_nikke_pipeline("single", None, target_member_id, member_route=(union, slug, target_sheet))
+                return _run_nikke_pipeline(
+                    "single", None, target_member_id, member_route=(union, slug, target_sheet),
+                    require_training_report_receipt=require_training_report_receipt,
+                )
         profile = parse_profile(os.getenv(PROFILE_ENV, ""))
         if profile is not None and str(scope or "").strip().lower() == "all" and not target_member_id:
             with tempfile.TemporaryDirectory(prefix="nikke-read-prefetch-") as tmp:
@@ -218,6 +225,7 @@ def _run_nikke_pipeline(
     *,
     member_route: tuple[str, str, str] | None = None,
     upload_scope: ExitStack | None = None,
+    require_training_report_receipt: bool = False,
 ) -> JobResult:
     scope_text = str(scope or "single").strip().lower() or "single"
     if scope_text not in {"single", "all"}:
@@ -237,6 +245,7 @@ def _run_nikke_pipeline(
     skipped_count = 0
     upload_ok_count = 0
     upload_total_count = 0
+    report_state = None
     try:
         with nikke_phase("source_configuration"):
             snapshot = load_healthcheck_snapshot()
@@ -286,6 +295,12 @@ def _run_nikke_pipeline(
                 or len(expected_members) != 1
                 or not isinstance(expected_members[0], dict)
                 or str(expected_members[0].get("member_id") or "").strip() != str(target_member_id).strip()
+                or (require_training_report_receipt and (
+                    download_result.stats.get("ok_count") != 1
+                    or download_result.stats.get("total_count") != 1
+                    or download_result.stats.get("failed_count") != 0
+                    or download_result.stats.get("skipped_count") != 0
+                ))
             ):
                 failures.append(_failure_entry(slug, "download", message="Routed member could not be verified in its configured alliance"))
                 continue
@@ -342,6 +357,7 @@ def _run_nikke_pipeline(
                 account=slug, files=files, sheet_id=target_sheet_id, healthcheck_snapshot=snapshot,
                 expected_members=download_result.outputs.get("expected_members"),
                 **({"expected_union_id": member_route[0]} if member_route else {}),
+                **({"require_training_report_receipt": True} if require_training_report_receipt else {}),
                 **({"input_dir": staged_directory,
                     "expected_roster": (guild_id, profile[guild_id]["roster_sha256"])}
                    if staged_directory is not None else {}),
@@ -364,6 +380,16 @@ def _run_nikke_pipeline(
         )
 
         if upload_result.ok:
+            if require_training_report_receipt:
+                result_state = upload_result.outputs.get("_member_report_state")
+                if (account_ok_count != 1 or account_total_count != 1
+                        or upload_result.stats.get("total_count") != 1
+                        or upload_result.stats.get("failed_count") != 0
+                        or upload_result.outputs.get("sheet_id") != target_sheet_id
+                        or not isinstance(result_state, str) or result_state not in REPORT_STATES):
+                    failures.append(_failure_entry(slug, "upload", message="The member write or report receipt was incomplete"))
+                    continue
+                report_state = result_state
             ok_count += 1
             continue
         upload_failures = upload_result.outputs.get("failed_files", []) if upload_result.outputs else []
@@ -407,5 +433,6 @@ def _run_nikke_pipeline(
         message=message,
         stats=summary,
         outputs={"_summary_only": True, "unions": union_summaries, "failures": failures,
-                 "download_warnings": download_warnings, "skipped": skipped},
+                 "download_warnings": download_warnings, "skipped": skipped,
+                 **({"_member_report_state": report_state} if require_training_report_receipt and not failures else {})},
     )
