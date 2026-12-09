@@ -58,7 +58,24 @@ def _is_retryable_http_status(status: int) -> bool:
     return status in {408, 429} or status >= 500
 
 
-def _send_once(url: str, payload: dict) -> tuple[int, str]:
+class _ObservedRedirect(urllib.request.HTTPRedirectHandler):
+    """Measure the standard redirect decision without changing it."""
+
+    def __init__(self, timing: dict) -> None:
+        super().__init__()
+        self.first_redirect_at: float | None = None
+        self.timing = timing
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        result = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if result is not None:
+            if self.first_redirect_at is None:
+                self.first_redirect_at = time.perf_counter()
+            self.timing["redirects"] += 1
+        return result
+
+
+def _send_once(url: str, payload: dict, timing: dict | None = None) -> tuple[int, str]:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -66,9 +83,21 @@ def _send_once(url: str, payload: dict) -> tuple[int, str]:
         headers={"Content-Type": "application/json; charset=utf-8"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=WEB_APP_NOTIFY_TIMEOUT_SECONDS) as resp:
+    redirect = _ObservedRedirect(timing) if timing is not None else None
+    open_request = urllib.request.build_opener(redirect).open if redirect is not None else urllib.request.urlopen
+    start = time.perf_counter() if timing is not None else 0.0
+    with open_request(req, timeout=WEB_APP_NOTIFY_TIMEOUT_SECONDS) as resp:
+        headers_at = time.perf_counter() if timing is not None else 0.0
         status = getattr(resp, "status", None) or resp.getcode()
-        body = resp.read().decode("utf-8", errors="replace")
+        if redirect is not None:
+            first = redirect.first_redirect_at if redirect.first_redirect_at is not None else headers_at
+            timing["first_ms"] += (first - start) * 1000
+            timing["follow_ms"] += (headers_at - first) * 1000
+        try:
+            body = resp.read().decode("utf-8", errors="replace")
+        finally:
+            if timing is not None:
+                timing["body_ms"] += (time.perf_counter() - headers_at) * 1000
     return int(status), body
 
 
@@ -77,9 +106,29 @@ def notify_web_app(url: str, payload: dict) -> tuple[int, str]:
     if not target_url:
         raise ValueError("missing web app url")
 
+    profile = payload.get("kind") == "training" and payload.get("include_training_timings") is True
+    timing = dict.fromkeys(("attempts", "redirects", "first_ms", "follow_ms", "body_ms", "retry_wait_ms"), 0) if profile else None
+    start = time.perf_counter() if profile else 0.0
+    try:
+        return _notify(target_url, payload, timing)
+    finally:
+        if timing is not None:
+            timing["total_ms"] = (time.perf_counter() - start) * 1000
+            # Numeric fields only: no URLs, redirects, payloads, or reply body.
+            try:
+                print("training_webapp_transport " + " ".join(f"{key}={round(value)}" for key, value in timing.items()))
+            except OSError:
+                pass  # A closed log stream must not change the acknowledgment.
+
+
+def _notify(target_url: str, payload: dict, timing: dict | None) -> tuple[int, str]:
     for attempt in range(1, WEB_APP_NOTIFY_ATTEMPTS + 1):
         try:
-            status, body = _send_once(target_url, payload)
+            if timing is None:
+                status, body = _send_once(target_url, payload)
+            else:
+                timing["attempts"] += 1
+                status, body = _send_once(target_url, payload, timing)
             if status < 200 or status >= 300:
                 raise RuntimeError(f"unexpected HTTP status: {status}")
             if not _is_success_body(body):
@@ -98,7 +147,10 @@ def notify_web_app(url: str, payload: dict) -> tuple[int, str]:
             _log(f"exception attempt={attempt}: {exc}")
 
         if attempt < WEB_APP_NOTIFY_ATTEMPTS:
+            start = time.perf_counter() if timing is not None else 0.0
             time.sleep(WEB_APP_NOTIFY_RETRY_DELAY_SECONDS * attempt)
+            if timing is not None:
+                timing["retry_wait_ms"] += (time.perf_counter() - start) * 1000
 
     raise RuntimeError(f"Web App notification failed after {WEB_APP_NOTIFY_ATTEMPTS} attempts")
 

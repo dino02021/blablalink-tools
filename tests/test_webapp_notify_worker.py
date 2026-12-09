@@ -1,6 +1,8 @@
 import json
 import sys
 import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 
 import pytest
 
@@ -169,3 +171,52 @@ def test_notify_training_preload_breakdown_is_logged_separately(monkeypatch):
     assert logs[0] == "training_webapp_timing_ms " + full
     assert logs[1] == "training_webapp_preload_ms " + detail
     assert logs[2].endswith("response=" + base[:300])
+
+
+@pytest.mark.parametrize("retry_count", [0, 1])
+def test_profiled_transport_keeps_redirect_method_and_retry_policy(monkeypatch, capsys, retry_count):
+    seen, sleeps = [], []
+    monkeypatch.setattr(webapp_notify_worker, "_log", lambda *args: None)
+    monkeypatch.setattr(webapp_notify_worker.time, "sleep", sleeps.append)
+
+    class Fixture(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            count = sum(event[0] == "POST" for event in seen)
+            seen.append(("POST", self.rfile.read(int(self.headers["Content-Length"]))))
+            if count < retry_count:
+                self.send_response(429)
+            else:
+                self.send_response(302)
+                self.send_header("Location", "/sensitive-receipt-url")
+            self.end_headers()
+
+        def do_GET(self):
+            seen.append(("GET", self.path))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok private-body")
+
+    payload = {"kind": "training", "include_training_timings": True, "items": ["private-payload"]}
+    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/private-post"
+            result = webapp_notify_worker.notify_web_app(url, payload)
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert result == (200, "ok private-body")
+    assert seen == [("POST", json.dumps(payload).encode())] * (retry_count + 1) + [("GET", "/sensitive-receipt-url")]
+    assert sleeps == [webapp_notify_worker.WEB_APP_NOTIFY_RETRY_DELAY_SECONDS] * retry_count
+    line = capsys.readouterr().out.strip()
+    assert line.startswith("training_webapp_transport ")
+    numbers = dict(s.split("=") for s in line.split()[1:])
+    assert set(numbers) == {"attempts", "redirects", "first_ms", "follow_ms", "body_ms", "retry_wait_ms", "total_ms"}
+    assert all(x.isdigit() for x in numbers.values())
+    assert int(numbers["attempts"]) == retry_count + 1
+    assert numbers["redirects"] == "1"
