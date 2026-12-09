@@ -152,3 +152,20 @@ def test_notify_web_app_batch_profiles_training_without_changing_saved_receipt(m
     upload_helpers._notify_web_app_batch(items, kind="change_visibility", spreadsheet_id="sheet-1")
     assert "include_training_timings" not in calls[1]
     assert len(logs) == 3
+
+
+def test_notify_training_preload_breakdown_is_logged_separately(monkeypatch):
+    monkeypatch.setenv("BLABLALINK_NIKKE_PHASE_LOG", "1")
+    monkeypatch.setattr(upload_helpers, "WEB_APP_URL", "https://example.test/exec")
+    logs = []
+    full = "lock:1,context:2,preload:3,redflag:4,score:5,flush:6,visibility:7,report:8,total:40"
+    detail = "cf:1,score:2,result:3,nickname:4,sheet:5,headers:6,roster:7"
+    base = "ok route=training " + "x" * 350
+    monkeypatch.setattr(upload_helpers, "log_msg", logs.append)
+    monkeypatch.setattr(upload_helpers, "notify_web_app", lambda *_: (
+        200, base + " preload_ms=" + detail + " timings_ms=" + full
+    ))
+    upload_helpers._notify_web_app_batch([{"ranges": ["B3"]}], spreadsheet_id="sheet-1")
+    assert logs[0] == "training_webapp_timing_ms " + full
+    assert logs[1] == "training_webapp_preload_ms " + detail
+    assert logs[2].endswith("response=" + base[:300])

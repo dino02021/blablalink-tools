@@ -717,6 +717,11 @@ def _notify_web_app_batch(
             if re.fullmatch(pattern, timing):
                 log_msg(f"training_webapp_timing_ms {timing}")
                 response_summary = normal
+                base, _, preload = normal.rpartition(" preload_ms=")
+                preload_keys = ("cf", "score", "result", "nickname", "sheet", "headers", "roster")
+                if re.fullmatch(",".join(rf"{key}:\d{{1,8}}" for key in preload_keys), preload):
+                    log_msg(f"training_webapp_preload_ms {preload}")
+                    response_summary = base
         response_summary = response_summary[:300]
         log_msg(
             f"web app notification completed: status={status} kind={kind} "
