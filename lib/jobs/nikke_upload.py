@@ -21,7 +21,8 @@ from ..healthcheck_config import (
 from ..log import log_exc, log_msg
 from ..utils import load_session, run_with_session_context
 from .common import JobResult, resolve_account, run_coro_sync
-from .nikke_receipt import REBUILD_NEEDED
+from .nikke_receipt import ALREADY_UPDATED, REBUILD_NEEDED
+from .training_writer_fence import TrainingWriterCoordinator, acquire_training_grant
 from .nikke_timing import nikke_phase
 from .session_runtime import run_with_operation_browser
 
@@ -136,6 +137,7 @@ def run_nikke_upload(
     expected_roster: tuple[str, str] | None = None,
     expected_union_id: str | None = None,
     require_training_report_receipt: bool = False,
+    training_writer_coordinator: TrainingWriterCoordinator | None = None,
 ) -> JobResult:
     if require_training_report_receipt and not (
         str(sheet_id or "").strip() and str(expected_union_id or "").strip() and expected_members and len(expected_members) == 1
@@ -180,6 +182,7 @@ def run_nikke_upload(
 
     ok_count = 0
     failed_files: List[Dict[str, str]] = []
+    grant = None
     try:
         with nikke_phase("upload_sheet_initial_read"):
             cli = get_gspread_client()
@@ -303,7 +306,16 @@ def run_nikke_upload(
         for ws, items in combined_changes.items():
             combined_updates.setdefault(ws, []).extend(items)
         with nikke_phase("commit_training_cells"):
-            is_applied, notify_items = _apply_updates(_filter_unchanged_updates(combined_updates, values_by_ws))
+            changed = _filter_unchanged_updates(combined_updates, values_by_ws)
+            if training_writer_coordinator is not None and changed:
+                grant = acquire_training_grant(
+                    training_writer_coordinator, spreadsheet_id=target_sheet_id, alliance_id=union_id,
+                )
+                # An earlier writer may have finished between planning and admission.
+                ensure_healthcheck_snapshot_current(snapshot)
+                if _read_training_values(sh, [member_sheet] + training_sheets) != values_by_ws:
+                    raise RuntimeError("Training source changed before the admitted commit")
+            is_applied, notify_items = _apply_updates(changed)
         if not is_applied:
             raise ValueError("批次上傳失敗")
         ok_count = total_count
@@ -312,19 +324,28 @@ def run_nikke_upload(
                 proof = _notify_web_app_batch(
                     notify_items,
                     spreadsheet_id=target_sheet_id,
-                    **({"require_training_report_receipt": True} if require_training_report_receipt else {}),
+                    **({"require_training_report_receipt": True}
+                       if require_training_report_receipt or grant is not None else {}),
                 )
         else:
             if require_training_report_receipt:
                 proof = REBUILD_NEEDED
             log_msg("web app notification skipped: no changed training cells")
+        if grant is not None:
+            # Ambiguous writes and incomplete receipts remain fenced. The coordinator
+            # may mark legacy complete, but only a verified projection can publish D1.
+            if proof != ALREADY_UPDATED:
+                raise RuntimeError("Admitted training write still requires report reconciliation")
+            if training_writer_coordinator.record_legacy_ready(grant) is not True:
+                raise RuntimeError("The training write revision is no longer current")
     except Exception as exc:  # noqa: BLE001
         log_exc(exc)
         return JobResult(
             ok=False, message=str(exc),
             stats={"ok_count": 0, "total_count": total_count, "failed_count": total_count},
             outputs={"input_dir": str(base_dir), "sheet_id": target_sheet_id, "sheet_name": target_sheet_name,
-                     "union_id": union_id, "failed_files": failed_files},
+                     "union_id": union_id, "failed_files": failed_files,
+                     **({"_training_write_status": "reconcile_required"} if grant is not None else {})},
         )
 
     outputs = {

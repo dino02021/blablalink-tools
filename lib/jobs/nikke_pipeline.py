@@ -19,6 +19,7 @@ from .common import JobResult, resolve_account
 from .nikke_batch_download import run_nikke_batch_download
 from .nikke_parallel_read import PROFILE_ENV, ReadCooldown, parse_profile, prepare_parallel_reads
 from .nikke_receipt import REPORT_STATES
+from .training_writer_fence import TrainingWriterCoordinator
 from .nikke_timing import nikke_phase
 from .nikke_upload import resolve_character_sheet_target, run_nikke_upload
 from .session_runtime import reuse_browser_for_operation
@@ -187,6 +188,7 @@ def run_nikke_pipeline(
     *,
     target_member_sheet_id: str | None = None,
     require_training_report_receipt: bool = False,
+    training_writer_coordinator: TrainingWriterCoordinator | None = None,
 ) -> JobResult:
     with reuse_gspread_client_for_operation(), nikke_phase("complete_job"), ExitStack() as upload_scope:
         # Stage speculative data separately from legacy serial files and remove it
@@ -208,12 +210,22 @@ def run_nikke_pipeline(
                 return _run_nikke_pipeline(
                     "single", None, target_member_id, member_route=(union, slug, target_sheet),
                     require_training_report_receipt=require_training_report_receipt,
+                    **({"training_writer_coordinator": training_writer_coordinator}
+                       if training_writer_coordinator is not None else {}),
                 )
         profile = parse_profile(os.getenv(PROFILE_ENV, ""))
         if profile is not None and str(scope or "").strip().lower() == "all" and not target_member_id:
             with tempfile.TemporaryDirectory(prefix="nikke-read-prefetch-") as tmp:
-                return _run_nikke_pipeline(scope, account, target_member_id, Path(tmp), profile, upload_scope=upload_scope)
-        return _run_nikke_pipeline(scope, account, target_member_id)
+                return _run_nikke_pipeline(
+                    scope, account, target_member_id, Path(tmp), profile, upload_scope=upload_scope,
+                    **({"training_writer_coordinator": training_writer_coordinator}
+                       if training_writer_coordinator is not None else {}),
+                )
+        return _run_nikke_pipeline(
+            scope, account, target_member_id,
+            **({"training_writer_coordinator": training_writer_coordinator}
+               if training_writer_coordinator is not None else {}),
+        )
 
 
 def _run_nikke_pipeline(
@@ -226,6 +238,7 @@ def _run_nikke_pipeline(
     member_route: tuple[str, str, str] | None = None,
     upload_scope: ExitStack | None = None,
     require_training_report_receipt: bool = False,
+    training_writer_coordinator: TrainingWriterCoordinator | None = None,
 ) -> JobResult:
     scope_text = str(scope or "single").strip().lower() or "single"
     if scope_text not in {"single", "all"}:
@@ -358,6 +371,8 @@ def _run_nikke_pipeline(
                 expected_members=download_result.outputs.get("expected_members"),
                 **({"expected_union_id": member_route[0]} if member_route else {}),
                 **({"require_training_report_receipt": True} if require_training_report_receipt else {}),
+                **({"training_writer_coordinator": training_writer_coordinator}
+                   if training_writer_coordinator is not None else {}),
                 **({"input_dir": staged_directory,
                     "expected_roster": (guild_id, profile[guild_id]["roster_sha256"])}
                    if staged_directory is not None else {}),

@@ -520,3 +520,93 @@ def test_member_receipt_checks_commit_then_handles_unchanged_without_second_writ
     unchanged = apply()
     assert unchanged.ok and unchanged.outputs["_member_report_state"] == "rebuild_needed"
     assert len(acks) == 1 and len(pipeline.bodies) == 1
+
+@pytest.mark.parametrize("fault", [
+    None, "denied", "ambiguous", "wrong_scope", "write_rejected", "bad_receipt",
+    "skipped_report", "old_revision", "drift_after_begin",
+])
+def test_training_fence_at_real_upload_boundary(pipeline, monkeypatch, fault):
+    from lib.jobs.training_writer_fence import TrainingWriterGrant
+
+    snapshot = gui.load_healthcheck_snapshot()
+    pipeline.phase = "download"
+    selected = download.run_nikke_batch_download(
+        account="account", healthcheck_snapshot=snapshot, target_member_id="id00",
+        expected_member_route=("guild", "target"),
+    )
+    assert selected.ok and len(selected.outputs["files"]) == 1
+    events = []
+    admitted = None
+    original_apply = helpers._apply_updates
+
+    class Coordinator:
+        def begin_training(self, *, spreadsheet_id, alliance_id, operation_id):
+            nonlocal admitted
+            assert spreadsheet_id == "target" and alliance_id == "guild"
+            assert len(operation_id) == 32
+            assert not pipeline.bodies
+            events.append("begin")
+            if fault == "denied":
+                return None
+            if fault == "ambiguous":
+                raise TimeoutError("ambiguous admission")
+            if fault == "drift_after_begin":
+                pipeline.grids["\u6210\u54e1\u540d\u7a31"][1][0] = "concurrent change"
+            admitted = TrainingWriterGrant(
+                "other" if fault == "wrong_scope" else spreadsheet_id,
+                alliance_id, operation_id, 2,
+            )
+            return admitted
+
+        def record_legacy_ready(self, grant):
+            assert grant == admitted
+            assert events == ["begin", "write", "report"]
+            events.append("ready")
+            return fault != "old_revision"
+
+    def commit(changed):
+        if changed:
+            assert events == ["begin"]
+            events.append("write")
+            if fault == "write_rejected":
+                return False, []
+        return original_apply(changed)
+
+    def notify(items, **kw):
+        assert events == ["begin", "write"]
+        assert pipeline.bodies and items and kw == {
+            "spreadsheet_id": "target", "require_training_report_receipt": True,
+        }
+        events.append("report")
+        if fault == "bad_receipt":
+            raise RuntimeError("incomplete receipt")
+        return "rebuild_needed" if fault == "skipped_report" else "already_updated"
+
+    monkeypatch.setattr(helpers, "_apply_updates", commit)
+    monkeypatch.setattr(helpers, "_notify_web_app_batch", notify)
+    pipeline.phase = "upload"
+    coordinator = Coordinator()
+
+    def apply():
+        return upload.run_nikke_upload(
+            account="account", sheet_id="target", expected_union_id="guild",
+            healthcheck_snapshot=snapshot, files=selected.outputs["files"],
+            expected_members=selected.outputs["expected_members"],
+            training_writer_coordinator=coordinator,
+        )
+
+    result = apply()
+    if fault in {"denied", "ambiguous", "wrong_scope", "drift_after_begin"}:
+        assert events == ["begin"] and not pipeline.bodies
+    elif fault == "write_rejected":
+        assert events == ["begin", "write"] and not pipeline.bodies
+    elif fault in {"bad_receipt", "skipped_report"}:
+        assert events == ["begin", "write", "report"] and len(pipeline.bodies) == 1
+    else:
+        assert events == ["begin", "write", "report", "ready"] and len(pipeline.bodies) == 1
+    assert result.ok is (fault is None)
+    if fault in {"drift_after_begin", "write_rejected", "bad_receipt", "skipped_report", "old_revision"}:
+        assert result.outputs["_training_write_status"] == "reconcile_required"
+    if fault is None:
+        assert apply().ok  # unchanged: no admission, report callback, or second write
+        assert len(events) == 4 and len(pipeline.bodies) == 1
