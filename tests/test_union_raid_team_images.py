@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from threading import Event
+
 from lib.gui.dialogs import union_raid_upload
 
 
@@ -104,3 +106,24 @@ def test_apply_formula_updates_uses_user_entered():
     union_raid_upload._apply_formula_updates(FakeWorksheet(), payload)
 
     assert calls == [(payload, "USER_ENTERED")]
+
+
+def test_catalog_reads_overlap_without_changing_precedence(monkeypatch):
+    avatar_started, info_started = Event(), Event()
+
+    def info():
+        info_started.set()
+        assert avatar_started.wait(3)
+        return [{"id": 3015, "name": "Original", "resource_id": 15}]
+
+    def avatar():
+        avatar_started.set()
+        assert info_started.wait(3)
+        return [{"id": 301500, "resource_id": 836, "costume_index": 1}]
+
+    monkeypatch.setattr(union_raid_upload, "_load_nikke_info_for_union_upload", info)
+    monkeypatch.setattr(union_raid_upload, "_load_nikke_avatar_map", avatar)
+    names, images = union_raid_upload._load_nikke_upload_maps()
+    assert names == {3015: "Original"}
+    icon = union_raid_upload._build_nikke_icon_url
+    assert images == {3015: icon(15, 0), 301500: icon(836, 1)}

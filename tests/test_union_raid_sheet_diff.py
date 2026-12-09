@@ -297,3 +297,27 @@ def test_raid_layout_and_catalog_reads_overlap_without_sharing_sheets(monkeypatc
     monkeypatch.setattr(dialog, "_extract_step_columns", lambda _ws, **_k: {1: {"damage_col": 3}})
     monkeypatch.setattr(dialog, "_extract_member_rows", lambda _sh, _ws, rows: [len(rows)])
     assert dialog._load_raid_upload_inputs(None, None) == ({1: "one"}, {1: "icon"}, {1: {"damage_col": 3}}, [2])
+def test_raid_scope_reads_only_named_sheet_column_merges_and_checks_id():
+    from types import SimpleNamespace
+    from lib.gui.dialogs import union_raid_upload as dialog
+
+    tab = SimpleNamespace(title="O'Brien Raid", id=9)
+    merges = [{"startRowIndex": 1, "startColumnIndex": 0, "endColumnIndex": 1}]
+
+    for matched in (True, False):
+        calls = []
+
+        def fetch_metadata(params=None):
+            calls.append(params)
+            response_id = 9 if params is None or matched else 10
+            return {"sheets": [{"properties": {"sheetId": response_id}, "merges": merges}]}
+
+        book = SimpleNamespace(fetch_sheet_metadata=fetch_metadata)
+        snapshot = dialog._read_raid_column_a_merge_metadata(book, tab)
+        assert snapshot["sheets"][0]["properties"]["sheetId"] == 9
+        assert snapshot["sheets"][0]["merges"] == merges
+        assert calls[0] == {
+            "ranges": ["'O''Brien Raid'!A:A"],
+            "fields": "sheets(properties(sheetId),merges)",
+        }
+        assert calls[1:] == ([] if matched else [None])

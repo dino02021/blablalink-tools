@@ -842,11 +842,38 @@ def _extract_step_columns(ws, *, headers=None) -> Dict[int, Dict[str, int]]:
     return out
 
 
+def _read_raid_column_a_merge_metadata(sh, ws):
+    title = getattr(ws, "title", "")
+    if title:
+        a1_title = "'" + title.replace("'", "''") + "'"
+        try:
+            target = sh.fetch_sheet_metadata(params={
+                "ranges": [a1_title + "!A:A"],
+                "fields": "sheets(properties(sheetId),merges)",
+            })
+            sheets = target.get("sheets") if isinstance(target, dict) else None
+            if isinstance(sheets, list) and len(sheets) == 1:
+                sheet = sheets[0]
+                props = sheet.get("properties") if isinstance(sheet, dict) else None
+                if (isinstance(props, dict) and props.get("sheetId") == ws.id
+                        and isinstance(sheet.get("merges"), list)):
+                    return target
+        except TypeError:
+            # Lightweight/legacy callers may only accept the no-arg form.
+            pass
+        except gspread.exceptions.APIError as exc:
+            # Use original behavior on an unsupported query, never retry
+            # authorization, quota, or server failures via a second read.
+            if getattr(getattr(exc, "response", None), "status_code", None) != 400:
+                raise
+    return sh.fetch_sheet_metadata()
+
+
 def _extract_member_rows(sh, ws, rows: List[str]) -> List[int]:
     """Return top rows of merged cells in column A (member blocks)."""
     result: List[int] = []
     try:
-        meta = sh.fetch_sheet_metadata()
+        meta = _read_raid_column_a_merge_metadata(sh, ws)
         sheets = meta.get("sheets", []) if isinstance(meta, dict) else []
         target = None
         for item in sheets:
@@ -1385,7 +1412,12 @@ def _load_nikke_avatar_map() -> List[Dict[str, Any]]:
 
 
 def _load_nikke_upload_maps() -> Tuple[Dict[int, str], Dict[int, str]]:
-    info_items = _load_nikke_info_for_union_upload()
+    # These public catalogs are independent. Keep map precedence unchanged:
+    # normalize character info first, then overlay costume-specific avatars.
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="raid-avatar") as pool:
+        avatars = pool.submit(_load_nikke_avatar_map)
+        info_items = _load_nikke_info_for_union_upload()
+        avatar_items = avatars.result()
     id_to_name: Dict[int, str] = {}
     id_to_image_url: Dict[int, str] = {}
     resource_to_name: Dict[int, str] = {}
@@ -1405,7 +1437,7 @@ def _load_nikke_upload_maps() -> Tuple[Dict[int, str], Dict[int, str]]:
             resource_default_image[resource_id] = _build_nikke_icon_url(resource_id, 0)
             id_to_image_url[nikke_id] = resource_default_image[resource_id]
 
-    for item in _load_nikke_avatar_map():
+    for item in avatar_items:
         avatar_id = _to_int(item.get("id"))
         resource_id = _to_int(item.get("resource_id"))
         costume_index = _to_int(item.get("costume_index"))
