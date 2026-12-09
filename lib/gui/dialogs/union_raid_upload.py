@@ -58,6 +58,7 @@ from ...jobs.union_raid_sheet_diff import build_raid_sheet_patch, read_raid_grid
 from ...utils import col_letter
 from ...utils import load_session, run_with_session_context
 from ...google_sheets.auth import get_gspread_client
+from ...google_sheets.workbook_metadata import initial_worksheet, open_workbook_for_tab_selection
 from ...log import log_exc, log_msg
 from ...api import fetch_guild_members
 
@@ -485,9 +486,9 @@ def _upload_to_sheets(
         return False, False, "sheet_id ??month ?⊥?"
     try:
         cli = get_gspread_client()
-        sh = cli.open_by_key(sheet_id)
+        sh = open_workbook_for_tab_selection(cli, sheet_id)
         ws_name = f"{month} 出刀總表"
-        ws = sh.worksheet(ws_name)
+        ws = initial_worksheet(sh, ws_name)
         log_msg(f"union_upload open_sheet ws={ws.title}")
     except gspread.exceptions.WorksheetNotFound as exc:
         log_exc(exc)

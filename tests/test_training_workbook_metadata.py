@@ -1,9 +1,11 @@
 
 from google.auth.credentials import AnonymousCredentials
 from gspread import Client, Spreadsheet
+from gspread.exceptions import WorksheetNotFound
+import pytest
 
 from lib.google_sheets.workbook_metadata import (
-    _InitialMetadataSpreadsheet, initial_training_worksheets, open_training_workbook,
+    _InitialMetadataSpreadsheet, initial_training_worksheets, initial_worksheet, open_training_workbook,
 )
 
 
@@ -49,4 +51,29 @@ def test_substitute_client_keeps_public_legacy_interfaces():
     assert calls == ["sheet"]
     assert initial_training_worksheets(sh) == ["tab"]
     assert calls == ["sheet", "worksheets"]
+
+
+@pytest.mark.parametrize("title", ["Raid", "Missing"])
+def test_named_selection_reuses_only_initial_metadata(monkeypatch, title):
+    requests = []
+    def metadata(_sh, params=None):
+        requests.append(params)
+        return {
+            "properties": {"title": "Fixture"},
+            "sheets": [{"properties": {
+                "sheetId": 4, "title": "Raid", "index": 0, "sheetType": "GRID",
+                "gridProperties": {"rowCount": 80, "columnCount": 14},
+            }, "merges": [{"startRowIndex": len(requests)}]}],
+        }
+
+    monkeypatch.setattr(Spreadsheet, "fetch_sheet_metadata", metadata)
+    sh = open_training_workbook(Client(AnonymousCredentials()), "id")
+    if title == "Missing":
+        with pytest.raises(WorksheetNotFound):
+            initial_worksheet(sh, title)
+    else:
+        ws = initial_worksheet(sh, title)
+        assert (ws.id, ws.title, ws.row_count, ws.col_count) == (4, "Raid", 80, 14)
+    assert len(requests) == 1
+    assert sh.fetch_sheet_metadata()["sheets"][0]["merges"] == [{"startRowIndex": 2}]
 

@@ -8,12 +8,12 @@ class _InitialMetadataSpreadsheet(Spreadsheet):
     def __init__(self, transport, sheet_id):
         self._initial_spreadsheet_metadata = None
         self._opening_with_metadata = True
-        self._reading_initial_worksheets = False
+        self._reading_initial_tabs = False
         super().__init__(transport, {"id": sheet_id})
         self._opening_with_metadata = False
 
     def fetch_sheet_metadata(self, params=None):
-        if self._reading_initial_worksheets and params is None and self._initial_spreadsheet_metadata is not None:
+        if self._reading_initial_tabs and params is None and self._initial_spreadsheet_metadata is not None:
             snapshot = self._initial_spreadsheet_metadata
             self._initial_spreadsheet_metadata = None
             return snapshot
@@ -22,16 +22,16 @@ class _InitialMetadataSpreadsheet(Spreadsheet):
             self._initial_spreadsheet_metadata = snapshot
         return snapshot
 
-    def take_initial_worksheets(self):
-        self._reading_initial_worksheets = True
+    def take_initial_tabs(self, select, *args):
+        self._reading_initial_tabs = True
         try:
-            return self.worksheets()
+            return select(*args)
         finally:
-            self._reading_initial_worksheets = False
+            self._reading_initial_tabs = False
             self._initial_spreadsheet_metadata = None
 
 
-def open_training_workbook(client, key):
+def open_workbook_for_tab_selection(client, key):
     """Open a fresh workbook while retaining only its first metadata response."""
     if isinstance(client, Client):
         # gspread 5 hands Spreadsheet a Client; 6 has a dedicated HTTPClient.
@@ -45,7 +45,16 @@ def open_training_workbook(client, key):
     return client.open_by_key(key)
 
 
+open_training_workbook = open_workbook_for_tab_selection
+
+
+def initial_worksheet(book, title):
+    if isinstance(book, _InitialMetadataSpreadsheet):
+        return book.take_initial_tabs(book.worksheet, title)
+    return book.worksheet(title)
+
+
 def initial_training_worksheets(book, *, fallback=True):
     if isinstance(book, _InitialMetadataSpreadsheet):
-        return book.take_initial_worksheets()
+        return book.take_initial_tabs(book.worksheets)
     return book.worksheets() if fallback else None
