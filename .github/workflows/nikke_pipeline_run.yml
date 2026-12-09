@@ -140,10 +140,42 @@ jobs:
           VERIFY_PARALLEL_READ: ${{ inputs.verify_parallel_read }}
           ACCOUNT: ${{ inputs.account }}
           SCOPE: ${{ inputs.scope }}
-          MEMBER_ID: ${{ inputs.member_id }}
-          MEMBER_SHEET_ID: ${{ inputs.member_sheet_id }}
           REQUIRE_MEMBER_REPORT_RECEIPT: ${{ inputs.require_member_report_receipt }}
         run: |
+          # Read routing IDs inside the shell so the runner cannot print them
+          # in the step's environment header. Register GitHub masks before
+          # launching the job, including when it logs an error.
+          MEMBER_ROUTE="$(python3 - <<'PY'
+          import json
+          import os
+
+          import sys
+
+          sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event:
+              inputs = json.load(event).get("inputs") or {}
+          for key in ("member_id", "member_sheet_id"):
+              value = inputs.get(key) or ""
+              if not isinstance(value, str) or any(c in value for c in ("\r", "\n", "\0")):
+                  raise SystemExit("Invalid member route input")
+              print(value)
+          print("member-route-ready")
+          PY
+          )"
+          mapfile -t MEMBER_ROUTE_VALUES <<< "$MEMBER_ROUTE"
+          if [ "${#MEMBER_ROUTE_VALUES[@]}" != "3" ] || [ "${MEMBER_ROUTE_VALUES[2]}" != "member-route-ready" ]; then
+            echo "Incomplete member route input" >&2
+            exit 1
+          fi
+          MEMBER_ID="${MEMBER_ROUTE_VALUES[0]}"
+          MEMBER_SHEET_ID="${MEMBER_ROUTE_VALUES[1]}"
+          unset MEMBER_ROUTE MEMBER_ROUTE_VALUES
+          for value in "$MEMBER_ID" "$MEMBER_SHEET_ID"; do
+            if [ -n "$value" ]; then
+              printf '::add-mask::%s\n' "${value//%/%25}"
+            fi
+          done
+          unset value
           if [ "$REQUIRE_MEMBER_REPORT_RECEIPT" = "true" ] && { [ "$SCOPE" != "all" ] || [ -n "$ACCOUNT" ] || [ -z "$MEMBER_ID" ] || [ -z "$MEMBER_SHEET_ID" ] || [ "$VERIFY_PARALLEL_READ" = "true" ]; }; then
             echo "A verified member route is required for the member report receipt" >&2
             exit 1
