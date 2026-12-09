@@ -1,0 +1,7 @@
+# Managed roster shadow boundary (isolated)
+
+The opt-in coordinator is injected at `_run_sync_upload_single`; the existing CLI and normal callers remain unchanged. The current `fetch_guild_members` returns an alliance and mapped items, with no independently verified complete-set evidence. A member count, a privacy-restricted character fetch, or an HTTP success must never authorize a departure. An actual coordinator must attest the full stable-ID digest against an independently complete, scope-bound roster before admitting a changed write. A coordinator is not wired by this patch.
+
+The guarded path verifies stable IDs, uses the previous roster's unique bindings to move existing training rows, rejects ambiguous source rows, and never matches an incoming new ID by nickname. Compaction keeps its normal atomic Sheets batch. Admission happens before that batch and the inputs are read again for drift; missing, conflicting, or ambiguous evidence does not proceed. If a successfully committed write has an unknown or stale completion, the shadow must remain fenced for reconciliation. The completion callback means only that the roster write was accepted for that revision, not that legacy reports or D1 have been rebuilt. A durable authority still must advance membership tenure on confirmed return and use it to exclude stale or foreign report rows.
+
+Synthetic integration covered the real sync job and batch planning/writer boundaries with 78 passing tests in the focused suite. No workbook, cloud database or production route was used.

@@ -813,3 +813,157 @@ def test_prepare_sync_sheets_uses_one_snapshot_with_grid_and_preserves_write_han
     assert cells == {2: [[{"formattedValue": "Header"}], []], 9: []}
     assert len(reads) == 1
     assert writes == [("sheet-id", {"requests": []})]
+
+def _guarded_roster_fixture():
+    names = FakeWorksheet([
+        ["Name", "Level", "member_id", "private field"],
+        ["Old Name", 710, "old-id", "old metadata"],
+        ["Stable", 720, "stable-id", "keep metadata"],
+        ["", "", "", ""],
+    ], "members")
+    training = FakeWorksheet([
+        ["Name", "skill", ""], ["", "", ""],
+        ["Old Name", 10, "old build"], ["Stable", 9, "stable build"], ["", "", ""],
+    ], "training")
+    other = FakeWorksheet([["other alliance", "unchanged"]], "other")
+    spreadsheet = FakeSpreadsheet([names, training])
+    spreadsheet.id = "fixture-book"
+    return names, training, other, spreadsheet
+
+
+def _roster_person(nickname, member_id, level=710):
+    return {"nickname": nickname, "member_id": member_id, "synchro_level": level}
+
+
+def test_managed_roster_replacement_and_rejoin_never_inherits_same_name_data():
+    from lib.jobs.roster_writer_fence import RosterWriterGrant
+
+    names, training, other, ss = _guarded_roster_fixture()
+    events = []
+    expected_count = 2
+
+    class Coordinator:
+        def begin_roster(self, *, spreadsheet_id, alliance_id, operation_id, roster_digest, member_count):
+            assert spreadsheet_id == "fixture-book" and alliance_id == "fixture-guild"
+            assert member_count == expected_count
+            events.append("begin")
+            return RosterWriterGrant(spreadsheet_id, alliance_id, operation_id, len(events), roster_digest)
+
+        def record_roster_written(self, grant):
+            assert events[-2:] == ["begin", "write"]
+            assert grant.revision > 0
+            events.append("written_not_published")
+            return True
+
+    write = ss.batch_update
+
+    def guarded_write(body):
+        assert events[-1] == "begin"
+        events.append("write")
+        return write(body)
+
+    ss.batch_update = guarded_write
+    coordinator = Coordinator()
+
+    def sync(members):
+        return sync_upload._sync_member_levels_to_worksheet(
+            names, members, [training], roster_writer_coordinator=coordinator, alliance_id="fixture-guild",
+        )
+
+    stable = _roster_person("Stable", "stable-id", 720)
+    old = _roster_person("Old Name", "old-id")
+    new = _roster_person("Old Name", "new-id")
+    sync([stable, old])
+    assert events == []  # Order alone is not a write.
+    sync([stable, new])
+    assert names._values[1:] == [
+        ["Stable", 720, "stable-id", "keep metadata"], ["Old Name", 710, "new-id", ""], ["", "", "", ""],
+    ]
+    assert training._values[2:4] == [["Stable", 9, "stable build"], ["Old Name", "", ""]]
+    expected_count = 1
+    sync([stable])
+    assert training._values[3] == ["", "", ""]
+    expected_count = 2
+    sync([stable, old])
+    assert training._values[3] == ["Old Name", "", ""]
+    assert names._values[2][2:] == ["old-id", ""]
+    assert other._values[0][:2] == ["other alliance", "unchanged"]
+    assert events == ["begin", "write", "written_not_published"] * 3
+
+
+@pytest.mark.parametrize("fault", ["missing-id", "duplicate-id", "unknown-training", "unproven", "wrong-digest", "drift", "commit-failure", "late"])
+def test_managed_roster_leaves_uncertain_writes_unpublished(fault):
+    from lib.jobs.roster_writer_fence import RosterWriterGrant
+
+    names, training, _other, ss = _guarded_roster_fixture()
+    incoming = [_roster_person("Stable", "stable-id", 720)]
+    if fault == "missing-id":
+        incoming.append(_roster_person("Someone", ""))
+    if fault == "duplicate-id":
+        incoming.append(_roster_person("Someone", "stable-id"))
+    if fault == "unknown-training":
+        training._values[2][0] = "Not the aligned member"
+    if fault == "commit-failure":
+        ss.rejected_sheet_id = training.id
+    events = []
+
+    class Coordinator:
+        def begin_roster(self, *, spreadsheet_id, alliance_id, operation_id, roster_digest, member_count):
+            events.append("begin")
+            assert member_count == 1
+            if fault == "unproven":
+                return None  # Legacy API count does not assert complete membership.
+            if fault == "drift":
+                names._values[1][3] = "changed after admission"
+            return RosterWriterGrant(
+                spreadsheet_id, alliance_id, operation_id, 2,
+                "unknown" if fault == "wrong-digest" else roster_digest,
+            )
+
+        def record_roster_written(self, grant):
+            events.append("record")
+            return fault != "late"
+
+    with pytest.raises((RuntimeError, ValueError)):
+        sync_upload._sync_member_levels_to_worksheet(
+            names, incoming, [training], roster_writer_coordinator=Coordinator(), alliance_id="fixture-guild",
+        )
+    assert len(ss.batch_requests) == int(fault in {"commit-failure", "late"})
+    assert ("record" in events) == (fault == "late")
+    assert ("begin" in events) == (fault not in {"missing-id", "duplicate-id", "unknown-training"})
+    if fault != "late":
+        assert names._values[1][2] == "old-id"
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_guarded_roster_job_requires_independent_completeness(monkeypatch, complete):
+    from lib.jobs.roster_writer_fence import RosterWriterGrant
+
+    workbook, members, _training = _make_complete_workbook()
+    workbook.id = "sheet-id"
+    _prepare_sync_job(monkeypatch, workbook)
+    events = []
+
+    class Coordinator:
+        def begin_roster(self, *, spreadsheet_id, alliance_id, operation_id, roster_digest, member_count):
+            assert not workbook.batch_requests
+            assert (spreadsheet_id, alliance_id, member_count) == ("sheet-id", "5631", 1)
+            events.append("begin")
+            if not complete:
+                return None
+            return RosterWriterGrant(spreadsheet_id, alliance_id, operation_id, 9, roster_digest)
+
+        def record_roster_written(self, grant):
+            assert len(workbook.batch_requests) == 1 and grant.revision == 9
+            events.append("written")
+            return True
+
+    before = members._values[1][:]
+    result = sync_upload._run_sync_upload_single(account="account", roster_writer_coordinator=Coordinator())
+    assert result.ok is complete
+    assert events == (["begin", "written"] if complete else ["begin"])
+    if complete:
+        assert members._values[1][2] == "new-id"
+    else:
+        assert members._values[1] == before
+        assert not workbook.batch_requests

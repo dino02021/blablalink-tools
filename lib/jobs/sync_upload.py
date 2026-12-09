@@ -24,6 +24,7 @@ from ..log import log_exc, log_msg
 from ..utils import load_session, run_with_session_context
 from .common import JobResult, resolve_account, run_coro_sync
 from .nikke_upload import resolve_character_sheet_target
+from .roster_writer_fence import RosterWriterCoordinator, acquire_roster_grant
 from .session_runtime import reuse_browser_for_operation, run_request_in_operation, run_with_operation_browser
 
 
@@ -374,12 +375,41 @@ def _character_source_rows(
     return [row for row in source_rows if row is not None]
 
 
+def _strict_character_sources(raw_values, member_entries, a_values, c_values, start_row):
+    # The previous roster has verified unique name-to-ID bindings. Resolve
+    # against that roster only; never against the arriving member's nickname.
+    known_names = {str(name).strip() for name, member_id in zip(a_values[1:], c_values[1:])
+                   if str(member_id).strip()}
+    rows_by_old_name = {}
+    for idx in range(start_row, len(raw_values) + 1):
+        if _is_training_row_empty(raw_values, idx):
+            continue
+        name = str(raw_values[idx - 1][0]).strip() if raw_values[idx - 1] else ""
+        if name not in known_names or name in rows_by_old_name:
+            raise ValueError("Roster sync cannot verify the identity of an existing training row")
+        rows_by_old_name[name] = idx
+
+    sources = []
+    for old_row, _ in member_entries:
+        if old_row is None:
+            continue
+        idx = rows_by_old_name.get(str(a_values[old_row - 1]).strip())
+        if idx is None:
+            idx = start_row + old_row - 2
+            if not _is_training_row_empty(raw_values, idx):
+                raise ValueError("Missing training identity does not imply a departed member")
+        sources.append(idx)
+    return sources
+
+
 def _sync_member_levels_to_worksheet(
     ws: Any,
     members: List[Dict[str, Any]],
     character_sheets: Optional[List[Any]] = None,
     *,
     cells_by_sheet: Optional[Dict[int, List[List[Dict[str, Any]]]]] = None,
+    roster_writer_coordinator: RosterWriterCoordinator | None = None,
+    alliance_id: str = "",
 ) -> Dict[str, int]:
     sync_members = _normalize_sync_members(members)
     total_count = len(sync_members)
@@ -388,6 +418,12 @@ def _sync_member_levels_to_worksheet(
     if total_count != len(members):
         raise ValueError("成員名單資料不完整，停止同步以免誤移除仍在聯盟的成員")
     member_ids = [member["member_id"] for member in sync_members if member["member_id"]]
+    strict_roster = roster_writer_coordinator is not None
+    if strict_roster and (
+        len(member_ids) != total_count or total_count > 32
+        or len({m["nickname"] for m in sync_members}) != total_count
+    ):
+        raise ValueError("Managed roster requires bounded, uniquely identified members")
     if len(member_ids) != len(set(member_ids)):
         raise ValueError("成員名單包含重複 Blabla ID，停止同步")
 
@@ -402,9 +438,16 @@ def _sync_member_levels_to_worksheet(
     data_last_row = _last_data_row(a_values, c_values)
     existing_name_to_row: Dict[str, int] = {}
     existing_member_id_to_row: Dict[str, int] = {}
-    for row_idx in range(2, data_last_row + 1):
+    for row_idx in range(2, (len(member_values) if strict_roster else data_last_row) + 1):
         name = str(a_values[row_idx - 1]).strip()
         member_id = str(c_values[row_idx - 1]).strip()
+        if strict_roster and (
+            bool(name) != bool(member_id)
+            or (not name and not _is_training_row_empty(member_values, row_idx))
+            or (member_id and member_id in existing_member_id_to_row)
+            or (name and name in existing_name_to_row)
+        ):
+            raise ValueError("Managed roster cannot identify every occupied existing member row")
         if name:
             existing_name_to_row.setdefault(name, row_idx)
         if member_id:
@@ -415,7 +458,7 @@ def _sync_member_levels_to_worksheet(
     for member in sync_members:
         member_id = member["member_id"]
         row_idx = existing_member_id_to_row.get(member_id) if member_id else None
-        if row_idx is None:
+        if row_idx is None and not strict_roster:
             row_idx = existing_name_to_row.get(member["nickname"])
         if row_idx is not None and row_idx not in matched_members_by_row:
             matched_members_by_row[row_idx] = member
@@ -442,7 +485,11 @@ def _sync_member_levels_to_worksheet(
         raw_values = _displayed_rows(sheet_cells)
         start_row = _character_sheet_start_row(sheet)
         source_last_row = max(start_row + data_last_row - 2, len(raw_values))
-        character_rows = _character_source_rows(raw_values, member_entries, a_values, start_row, sheet.row_count)
+        character_rows = (
+            _strict_character_sources(raw_values, member_entries, a_values, c_values, start_row)
+            if strict_roster else
+            _character_source_rows(raw_values, member_entries, a_values, start_row, sheet.row_count)
+        )
         source_last_row = max(source_last_row, max(character_rows, default=start_row - 1))
         changes, new_members = _plan_member_row_compaction(
             sheet, sheet_cells, start_row, source_last_row, character_rows, training_fields
@@ -451,7 +498,17 @@ def _sync_member_levels_to_worksheet(
         additions.extend(new_members)
 
     if requests or additions:
+        grant = None
+        if roster_writer_coordinator is not None:
+            grant = acquire_roster_grant(
+                roster_writer_coordinator, spreadsheet_id=ws.spreadsheet.id,
+                alliance_id=alliance_id, member_ids=member_ids,
+            )
+            if _read_member_cells(ws.spreadsheet, [ws, *character_sheets]) != cells_by_sheet:
+                raise RuntimeError("Roster or training rows changed after admission; reconcile before retrying")
         ws.spreadsheet.batch_update({"requests": requests + additions})
+        if grant is not None and roster_writer_coordinator.record_roster_written(grant) is not True:
+            raise RuntimeError("Roster commit is not confirmed for the current revision")
     matched_count = len(matched_members_by_row)
     appended_count = len(unmatched_members)
     return {
@@ -540,7 +597,7 @@ def _fetch_sync_roster(state: Dict[str, Any], slug: str):
     return run_with_operation_browser(state, fetch_guild_members, fallback=fallback)
 
 
-def _run_sync_upload_single(account: str | None = None, worksheet_name: str = "成員名稱") -> JobResult:
+def _run_sync_upload_single(account: str | None = None, worksheet_name: str = "成員名稱", *, roster_writer_coordinator: RosterWriterCoordinator | None = None) -> JobResult:
     slug = resolve_account(account)
     if not slug:
         return JobResult(ok=False, message="無法解析帳號")
@@ -584,11 +641,15 @@ def _run_sync_upload_single(account: str | None = None, worksheet_name: str = "�
         if missing_titles:
             raise ValueError(f"缺少角色練度工作表，停止同步：{'、'.join(missing_titles)}")
         character_sheets = [sheets_by_title[title] for title in character_titles]
+        if roster_writer_coordinator is not None and ws.spreadsheet.id != sheet_id:
+            raise RuntimeError("Roster writer target changed after routing")
         stats = _sync_member_levels_to_worksheet(
             ws,
             members,
             character_sheets=character_sheets,
             cells_by_sheet=cells_by_sheet,
+            **({"roster_writer_coordinator": roster_writer_coordinator, "alliance_id": guild_id}
+               if roster_writer_coordinator is not None else {}),
         )
         log_msg(f"sync stage=sheet_sync seconds={time.perf_counter()-sheets_started:.3f}")
         updated_count = int(stats["updated_count"])
