@@ -486,7 +486,7 @@ def _upload_to_sheets(
         return False, False, "sheet_id ??month ?⊥?"
     try:
         cli = get_gspread_client()
-        sh = open_workbook_for_tab_selection(cli, sheet_id)
+        sh = open_workbook_for_tab_selection(cli, sheet_id, tab_properties_only=True)
         ws_name = f"{month} 出刀總表"
         ws = initial_worksheet(sh, ws_name)
         log_msg(f"union_upload open_sheet ws={ws.title}")

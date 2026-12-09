@@ -5,7 +5,8 @@ from gspread.exceptions import WorksheetNotFound
 import pytest
 
 from lib.google_sheets.workbook_metadata import (
-    _InitialMetadataSpreadsheet, initial_training_worksheets, initial_worksheet, open_training_workbook,
+    _InitialMetadataSpreadsheet, initial_training_worksheets, initial_worksheet,
+    open_training_workbook, open_workbook_for_tab_selection,
 )
 
 
@@ -76,4 +77,23 @@ def test_named_selection_reuses_only_initial_metadata(monkeypatch, title):
         assert (ws.id, ws.title, ws.row_count, ws.col_count) == (4, "Raid", 80, 14)
     assert len(requests) == 1
     assert sh.fetch_sheet_metadata()["sheets"][0]["merges"] == [{"startRowIndex": 2}]
+
+
+@pytest.mark.parametrize("compact_ok", [True, False])
+def test_compact_open_only_scopes_initial_request(monkeypatch, compact_ok):
+    calls = []
+    def metadata(_sh, params=None):
+        calls.append(params)
+        if params and not compact_ok:
+            return {"properties": {"title": "Fixture"}, "sheets": []}
+        return {"properties": {"title": "Fixture"}, "sheets": [{"properties": {
+            "sheetId": 5, "title": "Raid", "index": 0, "sheetType": "GRID",
+            "gridProperties": {"rowCount": 80, "columnCount": 14},
+        }, "merges": [] if params else [{"startRowIndex": 3}]}]}
+
+    monkeypatch.setattr(Spreadsheet, "fetch_sheet_metadata", metadata)
+    sh = open_workbook_for_tab_selection(Client(AnonymousCredentials()), "id", tab_properties_only=True)
+    assert initial_worksheet(sh, "Raid").id == 5
+    assert sh.fetch_sheet_metadata()["sheets"][0]["merges"] == [{"startRowIndex": 3}]
+    assert calls == [{"fields": "properties,sheets(properties)"}] + [None] * (1 if compact_ok else 2)
 

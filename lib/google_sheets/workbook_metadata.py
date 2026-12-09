@@ -5,10 +5,11 @@ from gspread.exceptions import APIError
 
 
 class _InitialMetadataSpreadsheet(Spreadsheet):
-    def __init__(self, transport, sheet_id):
+    def __init__(self, transport, sheet_id, *, tab_properties_only=False):
         self._initial_spreadsheet_metadata = None
         self._opening_with_metadata = True
         self._reading_initial_tabs = False
+        self._tab_properties_only = tab_properties_only
         super().__init__(transport, {"id": sheet_id})
         self._opening_with_metadata = False
 
@@ -17,6 +18,19 @@ class _InitialMetadataSpreadsheet(Spreadsheet):
             snapshot = self._initial_spreadsheet_metadata
             self._initial_spreadsheet_metadata = None
             return snapshot
+        if self._opening_with_metadata and params is None and self._tab_properties_only:
+            try:
+                snapshot = super().fetch_sheet_metadata({"fields": "properties,sheets(properties)"})
+            except APIError as exc:
+                if getattr(getattr(exc, "response", None), "status_code", None) != 400:
+                    raise
+            else:
+                if (isinstance(snapshot, dict) and isinstance(snapshot.get("properties"), dict)
+                        and isinstance(snapshot.get("sheets"), list) and snapshot["sheets"]
+                        and all(isinstance(s, dict) and isinstance(s.get("properties"), dict)
+                                for s in snapshot["sheets"])):
+                    self._initial_spreadsheet_metadata = snapshot
+                    return snapshot
         snapshot = super().fetch_sheet_metadata(params)
         if self._opening_with_metadata and params is None:
             self._initial_spreadsheet_metadata = snapshot
@@ -31,13 +45,13 @@ class _InitialMetadataSpreadsheet(Spreadsheet):
             self._initial_spreadsheet_metadata = None
 
 
-def open_workbook_for_tab_selection(client, key):
+def open_workbook_for_tab_selection(client, key, *, tab_properties_only=False):
     """Open a fresh workbook while retaining only its first metadata response."""
     if isinstance(client, Client):
         # gspread 5 hands Spreadsheet a Client; 6 has a dedicated HTTPClient.
         transport = getattr(client, "http_client", client)
         try:
-            return _InitialMetadataSpreadsheet(transport, key)
+            return _InitialMetadataSpreadsheet(transport, key, tab_properties_only=tab_properties_only)
         except APIError as exc:
             # Keep open_by_key's original missing/permission behavior.
             if exc.response.status_code not in (403, 404):
