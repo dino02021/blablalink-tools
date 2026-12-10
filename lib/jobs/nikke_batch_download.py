@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 from pathlib import Path
+import time
 from typing import Any, Dict, List, Tuple
 
 from ..api import (
@@ -26,6 +27,7 @@ from ..google_sheets.auth import get_gspread_client
 from ..google_sheets.workbook_metadata import initial_training_worksheets, open_training_workbook
 from ..log import log_exc
 from ..utils import load_session, run_with_session_context
+from .moon_shadow_capture import capture_member
 from .common import JobResult, resolve_account, run_coro_sync
 from .nikke_timing import nikke_phase
 from .nikke_upload import resolve_character_sheet_target
@@ -80,6 +82,7 @@ async def _batch_download_with_ctx(
     target_member_id: str | None = None,
     output_dir: Path | None = None,
     expected_member_route: tuple[str, str] | None = None,
+    moon_shadow_union: str | None = None,
 ) -> Dict[str, Any]:
     with nikke_phase("lookup_download_account"):
         guild_id, _fetched_open_id, nikke_area_id = await fetch_union_info(ctx)
@@ -131,6 +134,7 @@ async def _batch_download_with_ctx(
                 "skip_reason": "指定成員不在此聯盟",
             }
 
+    shadow_rows = [] if not target_id and guild_id == moon_shadow_union else None
     created_files: List[str] = []
     failed_members: List[Dict[str, str]] = []
     skipped_members: List[Dict[str, str]] = []
@@ -187,6 +191,7 @@ async def _batch_download_with_ctx(
                     user_character_lookup=user_character_lookup,
                     healthcheck_context=healthcheck_context,
                     **({"output_dir": output_dir} if output_dir is not None else {}),
+            **({"moon_shadow_union": moon_shadow_union} if moon_shadow_union is not None else {}),
                 )
             except Exception as exc:  # noqa: BLE001
                 log_exc(exc)
@@ -198,6 +203,11 @@ async def _batch_download_with_ctx(
             if not outfile.exists():
                 failed_members.append({"nickname": nickname, "member_id": member_id, "message": "下載完成後找不到資料檔"})
                 continue
+            if shadow_rows is not None:
+                shadow_rows.append(capture_member(
+                    outfile, member_id, [str(code) for code, _ in filtered],
+                    member.get("synchro_level"), time.time_ns() // 1_000_000,
+                ))
             ok_count += 1
             created_files.append(outfile.name)
             expected_members.append({"nickname": nickname, "member_id": member_id, "expected_name_codes": [str(code) for code, _ in filtered]})
@@ -210,6 +220,7 @@ async def _batch_download_with_ctx(
         "failed_members": failed_members,
         "skipped_members": skipped_members,
         "expected_members": expected_members,
+        **({"_moon_shadow_rows": shadow_rows} if shadow_rows is not None else {}),
     }
 
 
@@ -222,6 +233,7 @@ def run_nikke_batch_download(
     output_dir: Path | None = None,
     session_runner=None,
     expected_member_route: tuple[str, str] | None = None,
+    moon_shadow_union: str | None = None,
 ) -> JobResult:
     slug = resolve_account(account)
     artifact_dir = output_dir if output_dir is not None else CHAR_DETAILS_DIR
@@ -244,6 +256,7 @@ def run_nikke_batch_download(
             target_member_id=target_member_id,
             **({"expected_member_route": expected_member_route} if expected_member_route is not None else {}),
             **({"output_dir": output_dir} if output_dir is not None else {}),
+            **({"moon_shadow_union": moon_shadow_union} if moon_shadow_union is not None else {}),
         )
         if session_runner is not None:
             result = run_coro_sync(functools.partial(session_runner, state, handler))
@@ -266,6 +279,8 @@ def run_nikke_batch_download(
     outputs = {"char_details_dir": str(artifact_dir), "guild_id": guild_id, "files": files,
                "failed_members": failed_members, "skipped_members": skipped_members,
                "expected_members": result.get("expected_members", []), "is_upload_ready": False}
+    if "_moon_shadow_rows" in result:
+        outputs["_moon_shadow_rows"] = result["_moon_shadow_rows"]
     stats = {"account": slug, "guild_id": guild_id, "ok_count": ok_count, "total_count": total_count,
              "skipped_count": skipped_count, "failed_count": max(len(failed_members), total_count - ok_count - skipped_count)}
     skip_reason = str(result.get("skip_reason", "") or "").strip()

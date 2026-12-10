@@ -189,3 +189,55 @@ def test_all_member_download_failures_are_warnings_without_upload(monkeypatch):
     assert result.outputs["failures"] == []
     assert result.outputs["download_warnings"][0]["failed_members"] == failed
     assert "下載警告" in result.message
+
+def test_moon_shadow_uses_same_cohort_and_keeps_legacy_success_on_outbox_failure(monkeypatch, tmp_path):
+    import json
+    from lib.jobs.moon_shadow_capture import MoonShadowTarget, capture_member
+    snapshot = object()
+    monkeypatch.setattr(nikke_pipeline, "_resolve_accounts", lambda *_: ["moon", "star"])
+    monkeypatch.setattr(nikke_pipeline, "load_healthcheck_snapshot", lambda: snapshot)
+    monkeypatch.setattr(nikke_pipeline, "resolve_character_sheet_target", lambda guild: ("sheet-" + guild, guild))
+    stats = {"ok_count": 32, "total_count": 32, "failed_count": 0, "skipped_count": 0}
+    rows = []
+    player_ids = [str(100 + i) for i in range(32)]
+    for player in player_ids:
+        doc = tmp_path / (player + ".json")
+        doc.write_text(json.dumps({"member_id": player, "expected_name_codes": ["123"], "nickname": "not included",
+            "healthcheck_context": {"target_spreadsheet_id": "sheet-1"},
+            "character_details": [{"name_code": 123, "sample": True, "unset": None}]}), encoding="utf8")
+        rows.append(capture_member(doc, player, ["123"], "841", 1234567891234))
+    calls = []
+
+    def download(account, healthcheck_snapshot, moon_shadow_union):
+        calls.append(("download", account))
+        assert healthcheck_snapshot is snapshot
+        assert moon_shadow_union == "1"
+        return JobResult(ok=True, stats=stats, outputs={
+            "guild_id": "1" if account == "moon" else "2",
+            "files": [f"{p}.json" for p in player_ids],
+            "expected_members": [{"member_id": p} for p in player_ids],
+            **({"_moon_shadow_rows": rows} if account == "moon" else {}),
+        })
+
+    def upload(**kw):
+        calls.append(("legacy", kw["account"]))
+        return JobResult(ok=True, stats=stats, outputs={"sheet_id": kw["sheet_id"]})
+
+    def broken_outbox(payload):
+        calls.append(("outbox", payload["batchId"]))
+        assert payload["scope"] == "moon" and len(payload["members"]) == 32
+        assert payload["members"][0]["synchroLevel"] == 841
+        assert payload["members"][0]["document"]["character_details"][0]["sample"] is True
+        assert "nickname" not in payload["members"][0]["document"]
+        raise OSError("mock sink unavailable")
+
+    monkeypatch.setattr(nikke_pipeline, "run_nikke_batch_download", download)
+    monkeypatch.setattr(nikke_pipeline, "run_nikke_upload", upload)
+    logs = []
+    monkeypatch.setattr(nikke_pipeline, "log_msg", logs.append)
+    cfg = MoonShadowTarget("1", "sheet-1", "same-batch", broken_outbox)
+    result = nikke_pipeline._run_nikke_pipeline("all", None, None, moon_shadow_target=cfg)
+    assert result.ok
+    assert calls == [("download", "moon"), ("legacy", "moon"), ("outbox", "same-batch"),
+        ("download", "star"), ("legacy", "star")]
+    assert logs == ["moon_shadow_outbox status=retry"]

@@ -162,7 +162,7 @@ class _ObservedRequests:
         return response
 
 
-def _download_worker(account, snapshot, output_dir, gate):
+def _download_worker(account, snapshot, output_dir, gate, moon_shadow_union=None):
     reasons = {}
     profile = {} if os.getenv("BLABLALINK_NIKKE_PHASE_LOG") == "1" else None
     phases = {} if profile is not None else None
@@ -185,6 +185,7 @@ def _download_worker(account, snapshot, output_dir, gate):
             healthcheck_snapshot=snapshot,
             output_dir=output_dir,
             session_runner=runner,
+            **({"moon_shadow_union": moon_shadow_union} if moon_shadow_union is not None else {}),
         )
     if profile:
         result.outputs["_request_profile"] = profile
@@ -284,7 +285,7 @@ def parse_profile(raw):
         return None
 
 
-def _gather(accounts, snapshot, parent, parallel, stage):
+def _gather(accounts, snapshot, parent, parallel, stage, moon_shadow_union=None):
     """Returns ordered results; only exactly two isolated browser processes can run."""
     started = time.perf_counter()
     # A Linux fork would copy the parent's already-open authorized Sheets
@@ -301,7 +302,8 @@ def _gather(accounts, snapshot, parent, parallel, stage):
         try:
             with ProcessPoolExecutor(max_workers=2 if parallel else 1, mp_context=workers) as pool:
                 completed = [
-                    pool.submit(_download_worker, account, snapshot, folder, gate)
+                    pool.submit(_download_worker, account, snapshot, folder, gate,
+                                *(() if moon_shadow_union is None else (moon_shadow_union,)))
                     for account, folder in zip(accounts, folders)
                 ]
                 readings = [task.result() for task in completed]
@@ -319,12 +321,15 @@ def _gather(accounts, snapshot, parent, parallel, stage):
     return readings, folders, time.perf_counter() - started, throttled
 
 
-def prepare_parallel_reads(accounts, snapshot, staging, profile):
+def prepare_parallel_reads(accounts, snapshot, staging, profile, *, moon_shadow_union=None):
     """Return guarded reads, or None to use normal serial downloads before any writes."""
     if profile is None or len(accounts) != 2 or len(set(accounts)) != 2:
         return None
     try:
-        readings, folders, seconds, throttled = _gather(accounts, snapshot, staging, True, "parallel")
+        readings, folders, seconds, throttled = _gather(
+            accounts, snapshot, staging, True, "parallel",
+            **({"moon_shadow_union": moon_shadow_union} if moon_shadow_union is not None else {}),
+        )
         if throttled:
             raise ReadCooldown("上游暫停練度讀取，為避免繼續加重流量，本次未寫入；請稍後再執行")
         summaries = [
