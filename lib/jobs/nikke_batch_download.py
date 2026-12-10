@@ -83,7 +83,10 @@ async def _batch_download_with_ctx(
     output_dir: Path | None = None,
     expected_member_route: tuple[str, str] | None = None,
     moon_shadow_union: str | None = None,
+    collect_personal_stats: bool = False,
 ) -> Dict[str, Any]:
+    if collect_personal_stats and (not expected_member_route or not target_member_id or output_dir is None):
+        raise ValueError("Personal stats collection requires one pinned member route and a private output directory")
     with nikke_phase("lookup_download_account"):
         guild_id, _fetched_open_id, nikke_area_id = await fetch_union_info(ctx)
     target_guild_id = str(guild_id or "").strip()
@@ -113,6 +116,7 @@ async def _batch_download_with_ctx(
             guild_id=target_guild_id,
             nikke_area_id=target_nikke_area_id,
         )
+    roster_observed_at = time.time_ns() // 1_000_000 if collect_personal_stats else None
     if not guild_id:
         return {"guild_id": "", "files": [], "ok_count": 0, "total_count": 0}
 
@@ -135,6 +139,7 @@ async def _batch_download_with_ctx(
             }
 
     shadow_rows = [] if not target_id and guild_id == moon_shadow_union else None
+    personal_row = None
     created_files: List[str] = []
     failed_members: List[Dict[str, str]] = []
     skipped_members: List[Dict[str, str]] = []
@@ -203,11 +208,15 @@ async def _batch_download_with_ctx(
             if not outfile.exists():
                 failed_members.append({"nickname": nickname, "member_id": member_id, "message": "下載完成後找不到資料檔"})
                 continue
-            if shadow_rows is not None:
-                shadow_rows.append(capture_member(
+            if shadow_rows is not None or collect_personal_stats:
+                captured = capture_member(
                     outfile, member_id, [str(code) for code, _ in filtered],
                     member.get("synchro_level"), time.time_ns() // 1_000_000,
-                ))
+                )
+                if shadow_rows is not None:
+                    shadow_rows.append(captured)
+                if collect_personal_stats and captured is not None:
+                    personal_row = {**captured, "rosterObservedAt": roster_observed_at}
             ok_count += 1
             created_files.append(outfile.name)
             expected_members.append({"nickname": nickname, "member_id": member_id, "expected_name_codes": [str(code) for code, _ in filtered]})
@@ -221,6 +230,7 @@ async def _batch_download_with_ctx(
         "skipped_members": skipped_members,
         "expected_members": expected_members,
         **({"_moon_shadow_rows": shadow_rows} if shadow_rows is not None else {}),
+        **({"_personal_stats": personal_row} if collect_personal_stats else {}),
     }
 
 
@@ -234,6 +244,7 @@ def run_nikke_batch_download(
     session_runner=None,
     expected_member_route: tuple[str, str] | None = None,
     moon_shadow_union: str | None = None,
+    collect_personal_stats: bool = False,
 ) -> JobResult:
     slug = resolve_account(account)
     artifact_dir = output_dir if output_dir is not None else CHAR_DETAILS_DIR
@@ -257,6 +268,7 @@ def run_nikke_batch_download(
             **({"expected_member_route": expected_member_route} if expected_member_route is not None else {}),
             **({"output_dir": output_dir} if output_dir is not None else {}),
             **({"moon_shadow_union": moon_shadow_union} if moon_shadow_union is not None else {}),
+            **({"collect_personal_stats": True} if collect_personal_stats else {}),
         )
         if session_runner is not None:
             result = run_coro_sync(functools.partial(session_runner, state, handler))
@@ -306,6 +318,12 @@ def run_nikke_batch_download(
     if len(files) != ok_count or len(outputs["expected_members"]) != ok_count:
         return JobResult(ok=False, message="下載資料清單不一致，停止上傳", stats=stats, outputs=outputs)
 
+    if collect_personal_stats and (ok_count != 1 or total_count != 1 or not result.get("_personal_stats")):
+        return JobResult(ok=False, message="Verified personal stats or live synchro level missing", stats=stats)
+    if collect_personal_stats:
+        return JobResult(ok=True, message="Personal stats collected", stats=stats,
+                         outputs={"_personal_stats": result["_personal_stats"]})
+
     outputs["is_upload_ready"] = ok_count > 0
     if stats["failed_count"]:
         names = "、".join(str(item.get("nickname", "")) for item in failed_members)
@@ -332,3 +350,19 @@ def run_nikke_batch_download(
         stats=stats,
         outputs=outputs,
     )
+
+
+def collect_routed_personal_stats(
+    *, account: str, member_id: str, expected_member_route: tuple[str, str],
+    healthcheck_snapshot: HealthcheckSnapshot, session_runner=None,
+):
+    """Private collector adapter; caller must verify the request and route first."""
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory(prefix="personal-stats-") as path:
+        result = run_nikke_batch_download(
+            account=account, healthcheck_snapshot=healthcheck_snapshot,
+            target_member_id=member_id, expected_member_route=expected_member_route,
+            output_dir=Path(path), session_runner=session_runner, collect_personal_stats=True,
+        )
+        return result.outputs.get("_personal_stats") if result.ok else None

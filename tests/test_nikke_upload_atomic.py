@@ -610,3 +610,28 @@ def test_training_fence_at_real_upload_boundary(pipeline, monkeypatch, fault):
     if fault is None:
         assert apply().ok  # unchanged: no admission, report callback, or second write
         assert len(events) == 4 and len(pipeline.bodies) == 1
+
+
+@pytest.mark.parametrize("level,expected", [("841", 841), (None, None)])
+def test_personal_stats_uses_the_live_routed_member_level_without_upload(pipeline, monkeypatch, tmp_path, level, expected):
+    player = "144000000000000011"
+    pipeline.members[0]["member_id"] = player
+    pipeline.members[0]["synchro_level"] = level
+    for member in pipeline.members[1:]:
+        member["synchro_level"] = 999  # never substitute another member's level
+    monkeypatch.setattr(download, "build_character_details_path", lambda name, out: out / (name + ".json"))
+    pipeline.phase = "download"
+    selected = download.run_nikke_batch_download(
+        account="account", healthcheck_snapshot=gui.load_healthcheck_snapshot(), target_member_id=player,
+        expected_member_route=("guild", "target"), output_dir=tmp_path, collect_personal_stats=True,
+    )
+    assert not pipeline.bodies
+    if expected is None:
+        assert not selected.ok
+        assert "_personal_stats" not in selected.outputs
+        return
+    assert selected.ok and set(selected.outputs) == {"_personal_stats"}
+    row = selected.outputs["_personal_stats"]
+    assert row["player"] == row["document"]["member_id"] == player
+    assert row["synchroLevel"] == expected
+    assert 0 < row["rosterObservedAt"] <= row["observedAt"]
