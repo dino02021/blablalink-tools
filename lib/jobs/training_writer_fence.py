@@ -10,6 +10,7 @@ class TrainingWriterGrant:
     alliance_id: str
     operation_id: str
     revision: int
+    ticket: str | None = None
 
 
 class TrainingWriterCoordinator(Protocol):

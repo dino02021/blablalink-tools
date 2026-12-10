@@ -23,6 +23,7 @@ from ..utils import load_session, run_with_session_context
 from .common import JobResult, resolve_account, run_coro_sync
 from .nikke_receipt import ALREADY_UPDATED, REBUILD_NEEDED
 from .training_writer_fence import TrainingWriterCoordinator, acquire_training_grant
+from .training_sheet_writer_transport import configured_training_writer
 from .nikke_timing import nikke_phase
 from .session_runtime import run_with_operation_browser
 
@@ -152,7 +153,9 @@ def run_nikke_upload(
             )
             if expected_union_id is not None and union_id != expected_union_id:
                 raise ValueError("Live alliance changed before the member upload")
-    except ValueError as exc:
+            if training_writer_coordinator is None:
+                training_writer_coordinator = configured_training_writer(workbook=target_sheet_id, alliance=union_id)
+    except (ValueError, RuntimeError) as exc:
         return JobResult(ok=False, message=str(exc))
 
     base_dir, target_files = _resolve_files(files, input_dir)
