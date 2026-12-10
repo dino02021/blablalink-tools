@@ -191,7 +191,6 @@ async def _batch_download_with_ctx(
                     user_character_lookup=user_character_lookup,
                     healthcheck_context=healthcheck_context,
                     **({"output_dir": output_dir} if output_dir is not None else {}),
-            **({"moon_shadow_union": moon_shadow_union} if moon_shadow_union is not None else {}),
                 )
             except Exception as exc:  # noqa: BLE001
                 log_exc(exc)
