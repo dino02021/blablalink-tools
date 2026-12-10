@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Callable
 
 from ..jobs.common import JobResult
+from ..jobs.moon_shadow_transport import moon_shadow_target_from_actions
 from ..jobs.nikke_batch_download import run_nikke_batch_download
 from ..jobs.nikke_pipeline import run_nikke_pipeline
 from ..jobs.nikke_receipt import REPORT_STATES
@@ -128,10 +129,14 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "nikke-batch-download":
         fn = lambda: run_nikke_batch_download(account=args.account)
     elif args.command == "nikke-pipeline":
+        shadow = moon_shadow_target_from_actions(scope=args.scope, account=args.account,
+            member_id=args.member_id, member_sheet_id=args.member_sheet_id,
+            require_member_report_receipt=args.require_member_report_receipt)
         fn = lambda: run_nikke_pipeline(
             scope=args.scope,
             account=args.account or None,
             target_member_id=args.member_id or None,
+            **({"moon_shadow_target": shadow} if shadow is not None else {}),
             **({"target_member_sheet_id": args.member_sheet_id} if args.member_sheet_id else {}),
             **({"require_training_report_receipt": True} if args.require_member_report_receipt else {}),
         )
