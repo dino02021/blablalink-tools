@@ -18,7 +18,7 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _post_json(origin, path, payload, headers):
+def _post_json(origin, path, payload, headers, *, timeout=6):
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
     if len(encoded) > _LIMIT:
         return None
@@ -26,7 +26,7 @@ def _post_json(origin, path, payload, headers):
         "Content-Type": "application/json; charset=utf-8", "Accept": "application/json", **headers,
     })
     # Never redirect or use proxy settings with service credentials.
-    with build_opener(ProxyHandler({}), _NoRedirect()).open(request, timeout=6) as response:
+    with build_opener(ProxyHandler({}), _NoRedirect()).open(request, timeout=timeout) as response:
         if response.status != 200 or response.headers.get_content_type() != "application/json":
             return None
         data = response.read(2049)
@@ -78,7 +78,7 @@ def moon_shadow_target_from_actions(*, scope, account, member_id, member_sheet_i
                     reply["status"] in ("queued", "duplicate", "already_delivered") and
                     type(reply["count"]) is int and reply["count"] == 32)
 
-        return MoonShadowTarget(union, book, batch, enqueue)
+        return MoonShadowTarget(union, book, batch, enqueue, grant_id)
     except Exception:
         print("[nikke] Moon D1 shadow: capture grant unavailable")
         return None

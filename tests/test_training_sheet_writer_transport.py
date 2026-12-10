@@ -59,3 +59,19 @@ def test_managed_marker_is_in_the_same_batch_but_not_in_the_report_request():
     req = ws.spreadsheet.body["requests"]
     assert [x["updateCells"]["start"]["sheetId"] for x in req] == [17, 42]
     assert '"ticket"' in req[1]["updateCells"]["rows"][0]["values"][0]["userEnteredValue"]["stringValue"]
+
+def test_prewrite_capture_is_complete_and_uses_original_documents_without_legacy_ack():
+    from types import SimpleNamespace
+    from lib.jobs.moon_shadow_capture import MoonShadowTarget, enqueue_moon_shadow
+
+    incoming = [{"player": str(i), "document": {"fixture": i}} for i in range(1, 33)]
+    sent = []
+    dest = MoonShadowTarget("321", BOOK, "gha_1_1", lambda x: sent.append(x) is None, "a" * 64)
+    download = SimpleNamespace(ok=True, stats={"ok_count": 32, "total_count": 32},
+                               outputs={"expected_members": [{"member_id": x["player"]} for x in incoming]})
+    assert enqueue_moon_shadow(dest, "321", BOOK, download, None, incoming[:-1], prewrite=True) == "held"
+    assert not sent
+    assert enqueue_moon_shadow(dest, "321", BOOK, download, None, incoming, prewrite=True) == "queued"
+    assert len(sent) == 1
+    assert {x["player"]: x["document"] for x in sent[0]["members"]} == {
+        x["player"]: x["document"] for x in incoming}

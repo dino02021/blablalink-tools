@@ -139,6 +139,7 @@ def run_nikke_upload(
     expected_union_id: str | None = None,
     require_training_report_receipt: bool = False,
     training_writer_coordinator: TrainingWriterCoordinator | None = None,
+    expected_capture_documents: Dict[str, Dict[str, Any]] | None = None,
 ) -> JobResult:
     if require_training_report_receipt and not (
         str(sheet_id or "").strip() and str(expected_union_id or "").strip() and expected_members and len(expected_members) == 1
@@ -241,6 +242,11 @@ def run_nikke_upload(
             nickname = obj.get("nickname", "")
             member_id = str(obj.get("member_id", "") or "").strip()
             details = obj.get("character_details", [])
+            if expected_capture_documents is not None:
+                reference = expected_capture_documents.get(member_id)
+                if (not reference or json.dumps(reference, sort_keys=True, ensure_ascii=False) != json.dumps(
+                        {k: obj.get(k) for k in reference}, sort_keys=True, ensure_ascii=False)):
+                    raise ValueError("Training file no longer matches the authenticated capture")
             if not nickname or not isinstance(details, list):
                 failed_files.append({"file": fname, "message": "資料檔格式錯誤"})
                 continue

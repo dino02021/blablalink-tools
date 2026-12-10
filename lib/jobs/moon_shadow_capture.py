@@ -15,6 +15,7 @@ class MoonShadowTarget:
     # Bound, deadline-limited outbox client. This callback must not write to
     # Sheets, send notifications, or start another BlaBlaLink collection.
     enqueue: Callable[[dict], bool]
+    grant_id: str | None = None
 
 
 def capture_member(path: Path, player: str, owned, level, observed_at: int):
@@ -47,14 +48,16 @@ def capture_member(path: Path, player: str, owned, level, observed_at: int):
         return None
 
 
-def enqueue_moon_shadow(target, union_id, sheet_id, download, upload, rows):
+def enqueue_moon_shadow(target, union_id, sheet_id, download, upload, rows, *, prewrite=False):
     """No exception or outbox response can retroactively fail a legacy upload."""
     if target is None or union_id != target.union_id or sheet_id != target.spreadsheet_id:
         return "not_applicable"
-    if (not download.ok or not upload.ok or download.stats.get("ok_count") != 32
-            or download.stats.get("total_count") != 32 or upload.stats.get("ok_count") != 32
-            or upload.stats.get("total_count") != 32 or upload.outputs.get("sheet_id") != sheet_id
-            or any(job.stats.get(k, 0) != 0 for job in (download, upload) for k in ("failed_count", "skipped_count"))
+    if (not download.ok or download.stats.get("ok_count") != 32 or download.stats.get("total_count") != 32
+            or (not prewrite and (not upload.ok or upload.stats.get("ok_count") != 32
+                or upload.stats.get("total_count") != 32 or upload.outputs.get("sheet_id") != sheet_id))
+            or (prewrite and not target.grant_id)
+            or any(job.stats.get(k, 0) != 0 for job in ((download,) if prewrite else (download, upload))
+                   for k in ("failed_count", "skipped_count"))
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", target.batch_id or "")
             or not isinstance(rows, list) or len(rows) != 32
             or any(not isinstance(r, dict) or not isinstance(r.get("player"), str) for r in rows)

@@ -21,6 +21,7 @@ from .nikke_batch_download import run_nikke_batch_download
 from .nikke_parallel_read import PROFILE_ENV, ReadCooldown, parse_profile, prepare_parallel_reads
 from .nikke_receipt import REPORT_STATES
 from .moon_shadow_capture import MoonShadowTarget, enqueue_moon_shadow
+from .training_sheet_writer_transport import configured_training_writer
 from .training_writer_fence import TrainingWriterCoordinator
 from .nikke_timing import nikke_phase
 from .nikke_upload import resolve_character_sheet_target, run_nikke_upload
@@ -378,19 +379,39 @@ def _run_nikke_pipeline(
                 "failed_members": download_result.outputs.get("failed_members", []),
             })
 
+        seal_enabled = os.getenv("BLABLALINK_TRAINING_LEGACY_SEAL") == "1"
+        managed_book = os.getenv("BLABLALINK_MOON_SHADOW_SHEET_ID", "")
+        managed_union = os.getenv("BLABLALINK_MOON_SHADOW_UNION_ID", "")
+        should_seal = seal_enabled and (target_sheet_id == managed_book or guild_id == managed_union)
+        writer = training_writer_coordinator
+        capture_docs = None
+        if should_seal:
+            if shadow is None or target_sheet_id != shadow.spreadsheet_id or guild_id != shadow.union_id or not shadow.grant_id:
+                failures.append(_failure_entry(slug, "upload", message="No authenticated capture for the managed training write"))
+                continue
+            try:
+                writer = configured_training_writer(workbook=target_sheet_id, alliance=guild_id,
+                    capture={"batch": shadow.batch_id, "grantId": shadow.grant_id})
+            except RuntimeError:
+                writer = None
+            if writer is None or enqueue_moon_shadow(shadow, guild_id, target_sheet_id, download_result, None,
+                                                       shadow_rows, prewrite=True) != "queued":
+                failures.append(_failure_entry(slug, "upload", message="The original training capture was not staged; Sheets untouched"))
+                continue
+            capture_docs = {r["player"]:r["document"] for r in shadow_rows}
         with nikke_phase("upload", account_index):
             upload_result = run_nikke_upload(
                 account=slug, files=files, sheet_id=target_sheet_id, healthcheck_snapshot=snapshot,
                 expected_members=download_result.outputs.get("expected_members"),
                 **({"expected_union_id": member_route[0]} if member_route else {}),
                 **({"require_training_report_receipt": True} if require_training_report_receipt else {}),
-                **({"training_writer_coordinator": training_writer_coordinator}
-                   if training_writer_coordinator is not None else {}),
+                **({"training_writer_coordinator": writer} if writer is not None else {}),
+                **({"expected_capture_documents": capture_docs} if capture_docs is not None else {}),
                 **({"input_dir": staged_directory,
                     "expected_roster": (guild_id, profile[guild_id]["roster_sha256"])}
                    if staged_directory is not None else {}),
             )
-        if shadow is not None:
+        if shadow is not None and not should_seal:
             verdict = enqueue_moon_shadow(shadow, guild_id, target_sheet_id, download_result, upload_result, shadow_rows)
             if verdict != "not_applicable":
                 log_msg(f"moon_shadow_outbox status={verdict}")

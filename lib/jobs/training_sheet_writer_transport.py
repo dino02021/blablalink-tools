@@ -12,7 +12,7 @@ _PATH = "/v1/training/sheet-writer"
 _APPS = r"https://script\.google\.com/macros/s/[A-Za-z0-9_-]{20,180}/exec"
 
 
-def configured_training_writer(*, workbook, alliance, environ=None, post=None):
+def configured_training_writer(*, workbook, alliance, environ=None, post=None, capture=None):
     """Off means legacy behavior; a configured managed target cannot fall back."""
     env = os.environ if environ is None else environ
     if env.get("BLABLALINK_TRAINING_SHEET_WRITER_ENABLED") != "1":
@@ -46,7 +46,7 @@ def configured_training_writer(*, workbook, alliance, environ=None, post=None):
         def begin_training(self, *, spreadsheet_id, alliance_id, operation_id):
             if (spreadsheet_id, alliance_id) != (workbook, alliance):
                 return None
-            reply = request("begin", operation_id)
+            reply = request("begin", operation_id, **({"capture": capture} if capture is not None else {}))
             if (not isinstance(reply, dict) or set(reply) != {"status", "operation", "epoch", "ticket", "terminal"}
                     or reply["status"] != "granted" or reply["operation"] != operation_id
                     or type(reply["epoch"]) is not int or reply["epoch"] < 1
