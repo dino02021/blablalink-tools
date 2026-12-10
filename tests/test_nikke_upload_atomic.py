@@ -136,8 +136,8 @@ class SheetsTransport(requests.Session):
 
 
 @pytest.fixture
-def pipeline(monkeypatch, tmp_path):
-    transport = SheetsTransport(30)
+def pipeline(monkeypatch, tmp_path, request):
+    transport = SheetsTransport(getattr(request, "param", 30))
     def client():
         session = SheetsSession(AnonymousCredentials(), transport.limiter, sleep=transport._advance, jitter=lambda: 0)
         monkeypatch.setattr(session, "_request_once", transport.request)
@@ -610,3 +610,151 @@ def test_training_fence_at_real_upload_boundary(pipeline, monkeypatch, fault):
     if fault is None:
         assert apply().ok  # unchanged: no admission, report callback, or second write
         assert len(events) == 4 and len(pipeline.bodies) == 1
+
+
+_real_upload_route = upload.resolve_character_sheet_for_account
+
+
+@pytest.mark.parametrize("pipeline", [32], indirect=True)
+@pytest.mark.parametrize("case", ["changed", "unchanged", "sheet-failure"])
+def test_moon_real_io_boundaries_and_same_snapshot(pipeline, monkeypatch, tmp_path, case):
+    """Use production collection/upload/D1 code; replace only external IO."""
+    import sqlite3
+    from pathlib import Path
+    from lib import api
+    from lib.jobs import nikke_pipeline
+    from lib.jobs.moon_shadow_direct import direct_target
+
+    guild = "501"
+    for i, member in enumerate(pipeline.members):
+        member.update(member_id=str(70000 + i), synchro_level=460 + i)
+        pipeline.grids["成員名稱"][i + 1][2] = member["member_id"]
+    roles = {r["name_code"]: r for r in pipeline.roles}
+    events = []
+    latest_docs = {}
+
+    class FakeRequest:
+        async def post(self, url, *, data):
+            if url == api.UNIONINFO_URL:
+                body = {"card": {"guild_id": guild, "intl_open_id": "fixture", "nikke_area_id": "area"}}
+            elif url == api.GUILDMEMBERS_URL:
+                assert data["guild_id"] == guild
+                body = {"items": pipeline.members}
+                events.append("roster")
+            elif url == api.USER_CHARACTERS_URL:
+                body = {"characters": [{"name_code": c, "grade": 3, "core": 0} for c in roles]}
+            elif url == api.CHAR_DETAILS_URL:
+                assert set(data["name_codes"]) == set(roles)
+                body = {"state_effects": [], "character_details": [
+                    {"name_code": c, "skill1_lv": 8, "skill2_lv": 9, "ulti_skill_lv": 10,
+                     "favorite_item_tid": "0", "favorite_item_lv": 0,
+                     **{f"{slot}_equip_{prop}": 2 for slot in ("head", "arm", "torso", "leg")
+                         for prop in ("tier", "lv")}}
+                    for c in data["name_codes"]]}
+            else:
+                pytest.fail(f"Unexpected outbound route: {url}")
+
+            async def response_json():
+                return {"data": body}
+
+            return SimpleNamespace(status=200, json=response_json)
+
+    async def session(_state, handle):
+        return await handle(SimpleNamespace(request=FakeRequest()))
+
+    for name in ("fetch_union_info", "fetch_guild_members", "fetch_user_characters", "fetch_user_character_details"):
+        monkeypatch.setattr(download, name, getattr(api, name))
+    monkeypatch.setattr(download, "build_character_details_path", api.build_character_details_path)
+    monkeypatch.setattr(upload, "resolve_character_sheet_for_account", _real_upload_route)
+    monkeypatch.setattr(upload, "fetch_union_info", api.fetch_union_info)
+    monkeypatch.setattr(upload, "load_session", lambda _slug: {"fixture": True})
+    monkeypatch.setattr(upload, "load_sheets", lambda: ([{"type":upload.CHAR_DETAILS_TYPE,
+                                                       "union_id":guild,"sheet_id":"target","name":"Audit"}], {}))
+    monkeypatch.setattr(upload, "run_with_operation_browser",
+                        lambda state, handle, **_: download.run_coro_sync(lambda: session(state, handle)))
+    monkeypatch.setattr(nikke_pipeline, "_load_union_account_map_from_env",
+                        lambda: [{"union_id":guild,"username":"fixture-moon"},{"union_id":"502","username":"fixture-star"}])
+    monkeypatch.setattr(nikke_pipeline, "load_sheets", upload.load_sheets)
+    monkeypatch.setattr(nikke_pipeline, "resolve_character_sheet_target", upload.resolve_character_sheet_target)
+    monkeypatch.setattr(nikke_pipeline, "load_healthcheck_snapshot", gui.load_healthcheck_snapshot)
+    monkeypatch.setattr(nikke_pipeline, "_resolve_accounts", lambda *_a, **_kw: pytest.fail("Must not enumerate accounts"))
+
+    def collect(**kw):
+        assert kw["account"] == "fixture-moon"
+        pipeline.phase = "download"
+        result = download.run_nikke_batch_download(**kw, output_dir=tmp_path, session_runner=session)
+        latest_docs.clear()
+        for name in result.outputs["files"]:
+            doc = json.loads((tmp_path / name).read_text(encoding="utf-8"))
+            latest_docs[doc["member_id"]] = doc
+        return result
+
+    def commit_sheets(**kw):
+        assert kw["account"] == "fixture-moon"
+        pipeline.phase = "upload"
+        events.append("sheets_started")
+        result = upload.run_nikke_upload(**kw)
+        events.append("sheets_ok" if result.ok else "sheets_failed")
+        return result
+
+    monkeypatch.setattr(nikke_pipeline, "run_nikke_batch_download", collect)
+    monkeypatch.setattr(nikke_pipeline, "run_nikke_upload", commit_sheets)
+    with sqlite3.connect(":memory:") as db:
+        db.row_factory = sqlite3.Row
+        db.executescript((Path(__file__).resolve().parents[1]/"docs/healthcheck-shadow-direct.sql").read_text())
+
+        def query(_path, _token, sql, params):
+            action = ("d1_write" if sql.startswith("WITH") else
+                      "d1_check_empty" if sql.startswith("SELECT 1") else "d1_readback")
+            events.append(action)
+            with db:
+                return [dict(x) for x in db.execute(sql, params).fetchall()]
+
+        # Establish no-change state through the real legacy path on identical fixture data.
+        if case == "unchanged":
+            with monkeypatch.context() as local:
+                local.setattr(nikke_pipeline, "_resolve_accounts", lambda *_: ["fixture-moon"])
+                assert nikke_pipeline._run_nikke_pipeline("single", "fixture-moon", None).ok
+            assert len(pipeline.bodies) == 1
+            events.clear()
+            pipeline.bodies.clear()
+            pipeline.notifications.clear()
+        if case == "sheet-failure":
+            pipeline.fail_write_title = "角色練度_鐵甲"
+
+        # The fake Sheets workbook uses the ID 'target'; route validation requires a
+        # realistic ID. Alias that ID in the fixture transport metadata and routing.
+        env = {"BLABLALINK_MOON_D1_ACCOUNT_ID": "a"*32,
+               "BLABLALINK_MOON_D1_DATABASE_ID": "01234567-abcd-abcd-abcd-0123456789ab",
+               "BLABLALINK_MOON_D1_API_TOKEN": "fixture-token-"+"x"*30,
+               "BLABLALINK_MOON_SHADOW_UNION_ID": guild,
+               "BLABLALINK_MOON_SHADOW_SHEET_ID": "target-sheet-fixture",
+               "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1"}
+        target = direct_target(env, query=query)
+        assert target is not None
+        # Real validators must see the same explicit ID at every edge.
+        monkeypatch.setattr(upload, "load_sheets", lambda: ([{"type":upload.CHAR_DETAILS_TYPE,
+                                                           "union_id":guild,"sheet_id":"target-sheet-fixture","name":"Audit"}], {}))
+        monkeypatch.setattr(nikke_pipeline, "load_sheets", upload.load_sheets)
+        monkeypatch.setattr(download, "resolve_character_sheet_target", upload.resolve_character_sheet_target)
+        grids_before = deepcopy(pipeline.grids)
+        result = nikke_pipeline._run_nikke_pipeline("single", None, None, moon_shadow_target=target)
+        assert result.ok is (case != "sheet-failure"), result.message
+        actual = [json.loads(row["payload"]) for row in db.execute("SELECT payload FROM healthcheck_shadow_latest ORDER BY row_number")]
+        if case == "sheet-failure":
+            assert not actual and "d1_write" not in events
+            assert pipeline.grids == grids_before and not pipeline.notifications
+            return
+        assert events.index("sheets_ok") < events.index("d1_write") < events.index("d1_readback")
+        assert len(actual) == 32 and len(latest_docs) == 32
+        for wrapped in actual:
+            snap = wrapped["member"]
+            ident = snap["player"]
+            doc = latest_docs[ident]
+            assert snap["synchroLevel"] == 460 + int(ident) - 70000
+            assert wrapped["spreadsheetId"] == "target-sheet-fixture"
+            assert snap["document"] == {k:v for k,v in doc.items() if k != "nickname"}
+        if case == "changed":
+            assert len(pipeline.bodies) == 1 and pipeline.grids != grids_before and pipeline.notifications
+        else:
+            assert pipeline.bodies == [] and pipeline.grids == grids_before and not pipeline.notifications
