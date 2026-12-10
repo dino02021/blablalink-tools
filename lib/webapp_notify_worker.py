@@ -9,6 +9,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from pathlib import Path
 
 try:
@@ -75,6 +76,15 @@ class _ObservedRedirect(urllib.request.HTTPRedirectHandler):
         return result
 
 
+class _ManagedTrainingRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        dst = urlsplit(newurl)
+        if (req.method != "POST" or code not in (302, 303) or dst.scheme != "https"
+                or dst.netloc != "script.googleusercontent.com" or dst.path != "/macros/echo" or dst.fragment):
+            return None
+        return urllib.request.Request(newurl, method="GET")
+
+
 def _send_once(url: str, payload: dict, timing: dict | None = None) -> tuple[int, str]:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
@@ -84,7 +94,10 @@ def _send_once(url: str, payload: dict, timing: dict | None = None) -> tuple[int
         method="POST",
     )
     redirect = _ObservedRedirect(timing) if timing is not None else None
-    open_request = urllib.request.build_opener(redirect).open if redirect is not None else urllib.request.urlopen
+    if "training_terminal" in payload:
+        open_request = urllib.request.build_opener(urllib.request.ProxyHandler({}), _ManagedTrainingRedirect()).open
+    else:
+        open_request = urllib.request.build_opener(redirect).open if redirect is not None else urllib.request.urlopen
     start = time.perf_counter() if timing is not None else 0.0
     with open_request(req, timeout=WEB_APP_NOTIFY_TIMEOUT_SECONDS) as resp:
         headers_at = time.perf_counter() if timing is not None else 0.0
@@ -122,6 +135,15 @@ def notify_web_app(url: str, payload: dict) -> tuple[int, str]:
 
 
 def _notify(target_url: str, payload: dict, timing: dict | None) -> tuple[int, str]:
+    if "training_terminal" in payload:
+        # Do not replay an unknown managed POST or write its response/body to logs.
+        try:
+            status, body = _send_once(target_url, payload, timing)
+            if 200 <= status < 300 and _is_success_body(body):
+                return status, body
+        except Exception:
+            pass
+        raise RuntimeError("Managed training acknowledgement requires reconciliation")
     for attempt in range(1, WEB_APP_NOTIFY_ATTEMPTS + 1):
         try:
             if timing is None:

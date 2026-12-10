@@ -502,7 +502,7 @@ def _equip_val(tier, lv):
 
 
 def _apply_updates(
-    updates_by_ws: Dict[Any, List[Tuple[int, int, List[Any]]]]
+    updates_by_ws: Dict[Any, List[Tuple[int, int, List[Any]]]], *, terminal=None
 ) -> Tuple[bool, List[Dict[str, Any]]]:
     """Commit all training and change cells together; never hide a failed sheet."""
     from gspread.utils import rowcol_to_a1
@@ -587,10 +587,18 @@ def _apply_updates(
                 ranges.append(cell_range)
         if ranges:
             notify_items.append({"sheet_name": ws.title, "ranges": ranges})
+    if terminal is not None:
+        book, location, auth = terminal
+        gid, row, col = location
+        if book != spreadsheet.id or any(ws.id == gid for ws in cells_by_ws):
+            raise ValueError("Protected training marker conflicts with the training write")
+        marker = json.dumps(["training-terminal-marker-v1", book, auth["epoch"], auth["operation"], auth["ticket"]], separators=(",", ":"))
+        requests_body.append({"updateCells": {"start": {"sheetId": gid, "rowIndex": row - 1,
+            "columnIndex": col - 1}, "rows": [{"values": [_user_entered_cell(marker)]}], "fields": "userEnteredValue"}})
     try:
         spreadsheet.batch_update({"requests": requests_body})
     except Exception as exc:
-        if not _is_uncertain_write_error(exc):
+        if terminal is not None or not _is_uncertain_write_error(exc):
             raise
         verified = _read_training_values(spreadsheet, list(cells_by_ws))
         for ws, rows in cells_by_ws.items():
@@ -698,22 +706,25 @@ def _notify_web_app_batch(
     spreadsheet_id: str | None = None,
     *,
     require_training_report_receipt: bool = False,
+    terminal=None,
 ) -> str | None:
     target_spreadsheet_id = str(spreadsheet_id or "").strip()
     if require_training_report_receipt and (kind != "training" or not items or not target_spreadsheet_id):
         raise ValueError("A complete training batch is required for a report receipt")
     if not items or not target_spreadsheet_id:
         return None
-    if not WEB_APP_URL:
+    if not (terminal or WEB_APP_URL):
         raise RuntimeError("Web App URL 未設定，無法更新紅標")
     payload = {"spreadsheet_id": target_spreadsheet_id, "items": items, "kind": kind}
     if require_training_report_receipt:
         payload["include_training_report_receipt"] = True
+    if terminal is not None:
+        payload["training_terminal"] = terminal["authorization"]
     profile = kind == "training" and os.getenv("BLABLALINK_NIKKE_PHASE_LOG") == "1"
     if profile:
         payload["include_training_timings"] = True
     try:
-        status, body = notify_web_app(WEB_APP_URL, payload)
+        status, body = notify_web_app(terminal["url"] if terminal else WEB_APP_URL, payload)
         proof = None
         if require_training_report_receipt:
             from ...jobs.nikke_receipt import read_training_report_receipt

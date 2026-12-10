@@ -1,3 +1,4 @@
+import time
 from lib.jobs.training_writer_fence import acquire_training_grant
 from lib.jobs.training_sheet_writer_transport import configured_training_writer
 
@@ -18,8 +19,11 @@ def test_training_writer_route_is_scoped_and_failure_never_authorizes_write():
         assert headers["CF-Access-Client-Secret"] == SECRET
         sent.append(payload)
         if payload["action"] == "begin":
-            return dict(status="granted", operation=payload["operation"], epoch=2,
-                        ticket="a0b1c2d3-0000-4000-8000-000000000111")
+            ticket = "a0b1c2d3-0000-4000-8000-000000000111"
+            terminal = {"url": "https://script.google.com/macros/s/"+"a"*30+"/exec", "marker":[42,2,3],
+                        "authorization":{"epoch":2,"operation":payload["operation"],"ticket":ticket,
+                                         "expiresAt":time.time_ns()//1_000_000+5000,"mac":"a"*64}}
+            return dict(status="granted", operation=payload["operation"], epoch=2,ticket=ticket,terminal=terminal)
         return None
 
     assert configured_training_writer(workbook=BOOK, alliance="321", environ={}) is None
@@ -31,3 +35,27 @@ def test_training_writer_route_is_scoped_and_failure_never_authorizes_write():
     assert not writer.record_legacy_ready(ticket)
     assert sent[1]["ticket"] == ticket.ticket
     assert sent[1]["operation"] == sent[0]["operation"]
+
+def test_managed_marker_is_in_the_same_batch_but_not_in_the_report_request():
+    from types import SimpleNamespace
+    from lib.gui.dialogs.nikke_upload import _apply_updates
+
+    class Book:
+        id = BOOK
+        body = None
+
+        def batch_update(self, value):
+            assert self.body is None
+            self.body = value
+
+    class Worksheet:
+        title, id, row_count, col_count = "training", 17, 32, 10
+        spreadsheet = Book()
+
+    ws = Worksheet()
+    ok, receipt = _apply_updates({ws: [(2, 2, [10])]}, terminal=(BOOK, [42, 2, 3],
+                                  {"epoch": 2, "operation": "op", "ticket": "ticket"}))
+    assert ok and receipt == [{"sheet_name": "training", "ranges": ["B2:B2"]}]
+    req = ws.spreadsheet.body["requests"]
+    assert [x["updateCells"]["start"]["sheetId"] for x in req] == [17, 42]
+    assert '"ticket"' in req[1]["updateCells"]["rows"][0]["values"][0]["userEnteredValue"]["stringValue"]

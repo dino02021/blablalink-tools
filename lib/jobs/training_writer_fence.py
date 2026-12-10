@@ -11,6 +11,7 @@ class TrainingWriterGrant:
     operation_id: str
     revision: int
     ticket: str | None = None
+    terminal: dict | None = None
 
 
 class TrainingWriterCoordinator(Protocol):

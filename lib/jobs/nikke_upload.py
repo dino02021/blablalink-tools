@@ -318,7 +318,11 @@ def run_nikke_upload(
                 ensure_healthcheck_snapshot_current(snapshot)
                 if _read_training_values(sh, [member_sheet] + training_sheets) != values_by_ws:
                     raise RuntimeError("Training source changed before the admitted commit")
-            is_applied, notify_items = _apply_updates(changed)
+            terminal = grant.terminal if grant is not None else None
+            if terminal is None:
+                is_applied, notify_items = _apply_updates(changed)
+            else:
+                is_applied, notify_items = _apply_updates(changed, terminal=(target_sheet_id, terminal["marker"], terminal["authorization"]))
         if not is_applied:
             raise ValueError("批次上傳失敗")
         ok_count = total_count
@@ -329,6 +333,7 @@ def run_nikke_upload(
                     spreadsheet_id=target_sheet_id,
                     **({"require_training_report_receipt": True}
                        if require_training_report_receipt or grant is not None else {}),
+                    **({"terminal": terminal} if terminal is not None else {}),
                 )
         else:
             if require_training_report_receipt:

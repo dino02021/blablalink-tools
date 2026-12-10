@@ -1,5 +1,6 @@
 """Optional, scope-pinned admission for the existing Python training writer."""
 import os
+import time
 import re
 
 from .moon_shadow_transport import _ID, _ORIGIN, _post_json
@@ -8,6 +9,7 @@ from .training_writer_fence import TrainingWriterGrant
 _BOOK = r"[A-Za-z0-9_-]{10,128}"
 _TICKET = r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
 _PATH = "/v1/training/sheet-writer"
+_APPS = r"https://script\.google\.com/macros/s/[A-Za-z0-9_-]{20,180}/exec"
 
 
 def configured_training_writer(*, workbook, alliance, environ=None, post=None):
@@ -45,12 +47,24 @@ def configured_training_writer(*, workbook, alliance, environ=None, post=None):
             if (spreadsheet_id, alliance_id) != (workbook, alliance):
                 return None
             reply = request("begin", operation_id)
-            if (not isinstance(reply, dict) or set(reply) != {"status", "operation", "epoch", "ticket"}
+            if (not isinstance(reply, dict) or set(reply) != {"status", "operation", "epoch", "ticket", "terminal"}
                     or reply["status"] != "granted" or reply["operation"] != operation_id
                     or type(reply["epoch"]) is not int or reply["epoch"] < 1
                     or not isinstance(reply["ticket"], str) or not re.fullmatch(_TICKET, reply["ticket"])):
                 return None
-            return TrainingWriterGrant(workbook, alliance, operation_id, reply["epoch"], reply["ticket"])
+            terminal = reply["terminal"]
+            if not isinstance(terminal, dict) or set(terminal) != {"url", "marker", "authorization"}:
+                return None
+            u, loc, g = terminal["url"], terminal["marker"], terminal["authorization"]
+            if (not isinstance(u, str) or not re.fullmatch(_APPS, u)
+                    or not isinstance(loc, list) or len(loc) != 3 or any(type(v) is not int for v in loc)
+                    or loc[0] < 0 or min(loc[1:]) < 1 or not isinstance(g, dict)
+                    or set(g) != {"epoch", "operation", "ticket", "expiresAt", "mac"}
+                    or (g["epoch"], g["operation"], g["ticket"]) != (reply["epoch"], operation_id, reply["ticket"])
+                    or type(g["expiresAt"]) is not int or not 0 < g["expiresAt"] - time.time_ns() // 1_000_000 <= 305_000
+                    or not isinstance(g["mac"], str) or not re.fullmatch("[a-f0-9]{64}", g["mac"])):
+                return None
+            return TrainingWriterGrant(workbook, alliance, operation_id, reply["epoch"], reply["ticket"], terminal)
 
         def record_legacy_ready(self, grant):
             if ((grant.spreadsheet_id, grant.alliance_id) != (workbook, alliance) or not grant.ticket):
