@@ -250,7 +250,19 @@ def _run_nikke_pipeline(
     if scope_text not in {"single", "all"}:
         return JobResult(ok=False, message=f"Unsupported scope: {scope}")
 
-    accounts = [member_route[1]] if member_route else _resolve_accounts(scope_text, account)
+    one_shot = moon_shadow_target is not None and moon_shadow_target.ready is not None
+    if one_shot:
+        if scope_text != "single" or account or target_member_id or member_route or staging is not None:
+            return JobResult(ok=False, message="Moon one-shot requires its verified single-alliance route")
+        try:
+            mapped_union, mapped_account = _resolve_member_route(moon_shadow_target.spreadsheet_id)
+        except ValueError:
+            return JobResult(ok=False, message="Moon one-shot could not resolve a unique alliance")
+        if mapped_union != moon_shadow_target.union_id or not moon_shadow_target.ready():
+            return JobResult(ok=False, message="Moon one-shot route or empty snapshot table could not be verified")
+        accounts = [mapped_account]
+    else:
+        accounts = [member_route[1]] if member_route else _resolve_accounts(scope_text, account)
     if not accounts:
         if scope_text == "all":
             return JobResult(ok=False, message="No accounts found in BLABLALINK_UNION_ACCOUNT_MAP_JSON")
@@ -331,6 +343,20 @@ def _run_nikke_pipeline(
                 failures.append(_failure_entry(slug, "download", message="Routed member could not be verified in its configured alliance"))
                 continue
 
+        if one_shot:
+            expected = download_result.outputs.get("expected_members")
+            files = download_result.outputs.get("files")
+            captured = {row.get("player") for row in shadow_rows if isinstance(row, dict)} if isinstance(shadow_rows, list) else set()
+            expected_ids = {row.get("member_id") for row in expected if isinstance(row, dict)} if isinstance(expected, list) else set()
+            if (not download_result.ok or str(download_result.outputs.get("guild_id") or "").strip() != shadow.union_id
+                    or not isinstance(files, list) or len(files) != 32
+                    or download_result.stats.get("ok_count") != 32 or download_result.stats.get("total_count") != 32
+                    or any(download_result.stats.get(k, 0) != 0 for k in ("failed_count", "skipped_count"))
+                    or not isinstance(expected, list) or len(expected) != 32 or len(expected_ids) != 32
+                    or not isinstance(shadow_rows, list) or len(shadow_rows) != 32
+                    or captured != expected_ids or any(not isinstance(i, str) or not i for i in captured)):
+                return JobResult(ok=False, message="Moon one-shot held: source alliance or 32-member cohort did not match")
+
         if not download_result.ok and not download_result.outputs.get("is_upload_ready"):
             if download_result.outputs.get("skip_reason"):
                 skipped_count += 1
@@ -365,6 +391,9 @@ def _run_nikke_pipeline(
             skipped.append({"account": slug, "union_id": guild_id, "message": str(exc)})
             continue
 
+        if one_shot and target_sheet_id != shadow.spreadsheet_id:
+            return JobResult(ok=False, message="Moon one-shot held: workbook mapping changed")
+
         if member_route and target_sheet_id != member_route[2]:
             failures.append(_failure_entry(slug, "download", message="Member training spreadsheet mapping changed"))
             continue
@@ -382,7 +411,8 @@ def _run_nikke_pipeline(
             upload_result = run_nikke_upload(
                 account=slug, files=files, sheet_id=target_sheet_id, healthcheck_snapshot=snapshot,
                 expected_members=download_result.outputs.get("expected_members"),
-                **({"expected_union_id": member_route[0]} if member_route else {}),
+                **({"expected_union_id": member_route[0]} if member_route else
+                   {"expected_union_id": shadow.union_id} if one_shot else {}),
                 **({"require_training_report_receipt": True} if require_training_report_receipt else {}),
                 **({"training_writer_coordinator": training_writer_coordinator}
                    if training_writer_coordinator is not None else {}),
@@ -394,6 +424,8 @@ def _run_nikke_pipeline(
             verdict = enqueue_moon_shadow(shadow, guild_id, target_sheet_id, download_result, upload_result, shadow_rows)
             if verdict != "not_applicable":
                 log_msg(f"moon_shadow_outbox status={verdict}")
+            if one_shot and verdict != "queued":
+                return JobResult(ok=False, message="Moon one-shot did not verify the D1 snapshot; do not repeat the legacy write")
         account_ok_count = int(upload_result.stats.get("ok_count", 0) or 0)
         account_total_count = max(int(upload_result.stats.get("total_count", 0) or 0),
                                   int(download_result.stats.get("total_count", 0) or 0))

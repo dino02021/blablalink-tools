@@ -132,6 +132,8 @@ def main(argv: list[str] | None = None) -> int:
         shadow = moon_shadow_target_from_actions(scope=args.scope, account=args.account,
             member_id=args.member_id, member_sheet_id=args.member_sheet_id,
             require_member_report_receipt=args.require_member_report_receipt)
+        if os.getenv("BLABLALINK_MOON_D1_ONCE") == "true" and shadow is None:
+            parser.error("The Moon one-shot validation was not armed for this run")
         fn = lambda: run_nikke_pipeline(
             scope=args.scope,
             account=args.account or None,

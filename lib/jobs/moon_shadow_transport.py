@@ -37,10 +37,29 @@ def moon_shadow_target_from_actions(*, scope, account, member_id, member_sheet_i
                                    require_member_report_receipt, environ=None, post=None, now=None):
     """Acquire an opaque capture grant before touching BlaBlaLink, once per attempt."""
     env = os.environ if environ is None else environ
+    if env.get("BLABLALINK_MOON_D1_ONCE") == "true":
+        if (env.get("BLABLALINK_MOON_D1_ONCE_ENABLED") != "1"
+                or env.get("GITHUB_ACTIONS") != "true"
+                or env.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+                or env.get("GITHUB_REF") != "refs/heads/main"
+                or env.get("GITHUB_REPOSITORY") != "dino02021/blablalink-tools"
+                or env.get("GITHUB_WORKFLOW_REF") !=
+                   "dino02021/blablalink-tools/.github/workflows/nikke_pipeline_run.yml@refs/heads/main"
+                or env.get("GITHUB_ACTOR") != "dino02021"
+                or env.get("GITHUB_RUN_ATTEMPT") != "1"
+                or any(env.get(k) for k in ("SCHEDULER_SOURCE", "SCHEDULER_JOB_NAME", "SCHEDULER_FIRE_TIME"))
+                or env.get("VERIFY_PARALLEL_READ") == "true"
+                or scope != "single" or account or member_id or member_sheet_id or require_member_report_receipt):
+            return None
+        from .moon_shadow_direct import direct_target
+        return direct_target(env)
     if (env.get("BLABLALINK_MOON_SHADOW_ENABLED") != "1" or
             env.get("GITHUB_ACTIONS") != "true" or env.get("GITHUB_EVENT_NAME") != "workflow_dispatch" or
             env.get("GITHUB_REF") != "refs/heads/main" or env.get("GITHUB_REPOSITORY") != "dino02021/blablalink-tools" or
             scope != "all" or account or member_id or member_sheet_id or require_member_report_receipt):
+        return None
+    mode = env.get("BLABLALINK_MOON_SHADOW_TRANSPORT", "")
+    if mode not in ("", "access"):
         return None
     try:
         origin = env.get("BLABLALINK_MOON_SHADOW_ORIGIN", "")

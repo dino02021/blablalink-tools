@@ -15,6 +15,8 @@ class MoonShadowTarget:
     # Bound, deadline-limited outbox client. This callback must not write to
     # Sheets, send notifications, or start another BlaBlaLink collection.
     enqueue: Callable[[dict], bool]
+    # Only the one-shot target supplies this read-only empty-table guard.
+    ready: Callable[[], bool] | None = None
 
 
 def capture_member(path: Path, player: str, owned, level, observed_at: int):
