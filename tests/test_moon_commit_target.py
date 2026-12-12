@@ -91,3 +91,31 @@ def test_private_replacement_partial_download_never_writes(monkeypatch,tmp_path)
        lambda *_:None,private_create_once(tmp_path),require_before_write=True)
     result=pipeline.run_nikke_pipeline(scope="single",account="moon-acct",moon_commit_target=target)
     assert not result.ok and not list(tmp_path.iterdir())
+
+def test_strict_combined_scope_keeps_other_alliance_when_moon_lacks_receipt(monkeypatch,tmp_path):
+    from lib.jobs import nikke_pipeline as pipeline
+    from lib.jobs.common import JobResult
+    rows,job=source()
+    monkeypatch.delenv(pipeline.PROFILE_ENV,raising=False)
+    monkeypatch.setattr(pipeline,"_resolve_accounts",lambda *_:["moon-acct","star-acct"])
+    monkeypatch.setattr(pipeline,"load_healthcheck_snapshot",object)
+    monkeypatch.setattr(pipeline,"resolve_character_sheet_target",lambda g:(MOON_BOOK,"Moon") if
+                        g=="moon-guild" else ("other-book","Other"))
+    def download(account,**_):
+        if account=="moon-acct":
+            return JobResult(ok=False,message="partial",stats={"ok_count":31,"total_count":32},outputs={
+                "guild_id":"moon-guild","files":["native"],"expected_members":job.outputs["expected_members"],
+                "_moon_shadow_rows":rows[:-1],"is_upload_ready":True})
+        return JobResult(ok=True,message="legacy",stats={"ok_count":30,"total_count":32},outputs={
+            "guild_id":"star-guild","files":["normal"],"expected_members":[]})
+    calls=[]
+    def upload(**kwargs):
+        assert kwargs["account"]=="star-acct" and "moon_commit_observer" not in kwargs
+        calls.append(kwargs["account"])
+        return JobResult(ok=True,message="legacy",stats={"ok_count":30,"total_count":32})
+    monkeypatch.setattr(pipeline,"run_nikke_batch_download",download)
+    monkeypatch.setattr(pipeline,"run_nikke_upload",upload)
+    target=MoonCommitTarget("moon-guild","same-job",lambda *_:({"spreadsheetId":MOON_BOOK},"f"*64),
+                            lambda *_:None,private_create_once(tmp_path),require_before_write=True)
+    outcome=pipeline.run_nikke_pipeline(scope="all",moon_commit_target=target)
+    assert not outcome.ok and calls==["star-acct"] and not list(tmp_path.iterdir())

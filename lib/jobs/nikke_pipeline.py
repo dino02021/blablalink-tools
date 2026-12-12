@@ -21,7 +21,7 @@ from .nikke_batch_download import run_nikke_batch_download
 from .nikke_parallel_read import PROFILE_ENV, ReadCooldown, parse_profile, prepare_parallel_reads
 from .nikke_receipt import REPORT_STATES
 from .moon_shadow_capture import MoonShadowTarget, enqueue_moon_shadow
-from .moon_commit_target import MoonCommitTarget, first_commit_observer
+from .moon_commit_target import MOON_BOOK, MoonCommitTarget, first_commit_observer
 from .training_writer_fence import TrainingWriterCoordinator
 from .nikke_timing import nikke_phase
 from .nikke_upload import resolve_character_sheet_target, run_nikke_upload
@@ -294,8 +294,9 @@ def _run_nikke_pipeline(
         return JobResult(ok=False, message="Private Moon capture routes disagree")
     capture_union = shadow.union_id if shadow else (receipt_target.union_id if receipt_target else None)
     require_receipt = bool(receipt_target and receipt_target.require_before_write)
-    if require_receipt and (scope_text!="single" or len(accounts)!=1 or shadow is not None):
-        return JobResult(ok=False,message="The replacement receipt host permits one Moon cohort only")
+    if require_receipt and (shadow is not None or scope_text not in ("single","all")
+                            or len(accounts)!=(1 if scope_text=="single" else 2)):
+        return JobResult(ok=False,message="The private receipt host needs the admitted original alliance scope")
     prefetched = None
     if staging is not None:
         try:
@@ -420,8 +421,14 @@ def _run_nikke_pipeline(
             })
 
         commit_observer = first_commit_observer(receipt_target,guild_id,target_sheet_id,download_result,shadow_rows)
-        if require_receipt and commit_observer is None:
-            return JobResult(ok=False,message="The replacement did not obtain the admitted original Moon cohort")
+        moon_scope = receipt_target is not None and (
+            guild_id==receipt_target.union_id or target_sheet_id==MOON_BOOK
+        )
+        if require_receipt and (moon_scope or scope_text=="single") and commit_observer is None:
+            if scope_text=="single":
+                return JobResult(ok=False,message="The replacement did not obtain the admitted original Moon cohort")
+            failures.append(_failure_entry(slug,"upload",message="The private Moon receipt was not admitted"))
+            continue
         with nikke_phase("upload", account_index):
             upload_result = run_nikke_upload(
                 account=slug, files=files, sheet_id=target_sheet_id, healthcheck_snapshot=snapshot,
