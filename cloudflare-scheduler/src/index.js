@@ -1,4 +1,5 @@
 // Cloudflare Workers Scheduler - Auto-deployed (v1.1)
+import { routeCombinedTraining } from "./combined-training-route.mjs"
 const DEFAULT_TIMEZONE = "Asia/Taipei"
 const DEFAULT_REF = "main"
 const DEFAULT_CONFIG_PATH = ".github/runtime/scheduler_config.json"
@@ -63,7 +64,7 @@ async function evaluateSchedule(now, env, shouldDispatch) {
   const dispatched = []
   if (shouldDispatch) {
     for (const job of dueJobs) {
-      dispatched.push(await dispatchWorkflow(job, zoned, env))
+      dispatched.push(await routeCombinedTraining(job, zoned, env, () => dispatchWorkflow(job, zoned, env)))
     }
   }
 
