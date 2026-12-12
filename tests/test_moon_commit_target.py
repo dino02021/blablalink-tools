@@ -72,3 +72,22 @@ def test_normal_pipeline_mints_only_moon_receipt_from_original_download(monkeypa
     result=pipeline.run_nikke_pipeline(scope="all",moon_commit_target=target)
     assert result.ok and wanted==["moon-acct","other-acct"]
     assert "_moon_shadow_rows" not in result.outputs and len(list(tmp_path.glob("moon-commit-*.json")))==1
+
+def test_private_replacement_partial_download_never_writes(monkeypatch,tmp_path):
+    from lib.jobs import nikke_pipeline as pipeline
+    from lib.jobs.common import JobResult
+    rows,job=source()
+    monkeypatch.delenv(pipeline.PROFILE_ENV,raising=False)
+    monkeypatch.setattr(pipeline,"_resolve_accounts",lambda *_:["moon-acct"])
+    monkeypatch.setattr(pipeline,"load_healthcheck_snapshot",object)
+    monkeypatch.setattr(pipeline,"resolve_character_sheet_target",lambda _: (MOON_BOOK,"Moon"))
+    monkeypatch.setattr(pipeline,"run_nikke_batch_download",lambda **_:JobResult(
+        ok=False,message="fixture",stats={"ok_count":31,"total_count":32},outputs={
+            "guild_id":"moon-guild","files":["native"],"expected_members":job.outputs["expected_members"],
+            "_moon_shadow_rows":rows[:-1],"is_upload_ready":True}))
+    monkeypatch.setattr(pipeline,"run_nikke_upload",lambda **_:(_ for _ in ()).throw(
+        AssertionError("partial private replacement must never write")))
+    target=MoonCommitTarget("moon-guild","same-job",lambda *_:({"spreadsheetId":MOON_BOOK},"f"*64),
+       lambda *_:None,private_create_once(tmp_path),require_before_write=True)
+    result=pipeline.run_nikke_pipeline(scope="single",account="moon-acct",moon_commit_target=target)
+    assert not result.ok and not list(tmp_path.iterdir())

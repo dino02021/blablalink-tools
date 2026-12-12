@@ -293,6 +293,9 @@ def _run_nikke_pipeline(
     if receipt_target and shadow and receipt_target.union_id != shadow.union_id:
         return JobResult(ok=False, message="Private Moon capture routes disagree")
     capture_union = shadow.union_id if shadow else (receipt_target.union_id if receipt_target else None)
+    require_receipt = bool(receipt_target and receipt_target.require_before_write)
+    if require_receipt and (scope_text!="single" or len(accounts)!=1 or shadow is not None):
+        return JobResult(ok=False,message="The replacement receipt host permits one Moon cohort only")
     prefetched = None
     if staging is not None:
         try:
@@ -417,6 +420,8 @@ def _run_nikke_pipeline(
             })
 
         commit_observer = first_commit_observer(receipt_target,guild_id,target_sheet_id,download_result,shadow_rows)
+        if require_receipt and commit_observer is None:
+            return JobResult(ok=False,message="The replacement did not obtain the admitted original Moon cohort")
         with nikke_phase("upload", account_index):
             upload_result = run_nikke_upload(
                 account=slug, files=files, sheet_id=target_sheet_id, healthcheck_snapshot=snapshot,

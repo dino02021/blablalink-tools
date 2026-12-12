@@ -32,6 +32,7 @@ class MoonCommitTarget:
     # independent post-image from the same workbook, at confirmed provider ACK.
     after: Callable
     persist: Callable
+    require_before_write: bool=False
 
 
 def first_commit_observer(target, guild, book, download, rows):
