@@ -30,3 +30,11 @@ test("only a definitive first legacy claim can dispatch while private routing is
   for(const fn of [async()=>{throw Error("timeout")},async()=>({slot:"wrong",status:"legacy_first_dispatch"})])
     assert.equal((await routeCombinedTraining(job,z,make(fn),forbid)).status,"private_claim_unconfirmed");
 });
+
+test("the Python Worker RPC string uses the same no-duplicate protocol",async()=>{
+  const config={NIKKE_PRIVATE_SLOT:slot,NIKKE_PRIVATE:{
+    async claim_combined_training(){return JSON.stringify({slot,status:"private_accepted"});}
+  }};
+  assert.equal((await routeCombinedTraining(job,z,config,()=>assert.fail("do not redispatch"))).status,
+               "private_accepted");
+});

@@ -21,6 +21,7 @@ export async function routeCombinedTraining(job, zoned, env, dispatchLegacy) {
   let d;
   try {
     d = await env.NIKKE_PRIVATE.claim_combined_training(slot);
+    if (typeof d === "string") d=JSON.parse(d);
   } catch {
     return held("private_claim_unconfirmed");
   }
