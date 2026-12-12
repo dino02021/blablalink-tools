@@ -78,7 +78,7 @@ def first_commit_observer(target, guild, book, download, rows):
             return False
         bundle={"workbook":book,"guild":guild,"batch":target.batch_id,
                 "roster_revision":roster_revision,"submitted_ms":submitted_ms,"acknowledged_ms":terminal_ms,
-                "request":body,"source":cohort,**evidence}
+                "request":body,"source":cohort,"preimage":before,**evidence}
         return target.persist(target.batch_id,bundle) is True
     return observe
 
