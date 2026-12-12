@@ -138,7 +138,13 @@ def run_nikke_upload(
     expected_union_id: str | None = None,
     require_training_report_receipt: bool = False,
     training_writer_coordinator: TrainingWriterCoordinator | None = None,
+    moon_commit_observer=None,
 ) -> JobResult:
+    if moon_commit_observer is not None and not (
+        callable(moon_commit_observer) and sheet_id=="1clWsL5q8ZCVvlf6Sh2KX-gqywniz1ima5w1aDT33TuQ"
+        and expected_union_id and expected_members and len(expected_members)==32
+    ):
+        return JobResult(ok=False,message="Private Moon commit observer requires the exact admitted cohort")
     if require_training_report_receipt and not (
         str(sheet_id or "").strip() and str(expected_union_id or "").strip() and expected_members and len(expected_members) == 1
     ):
@@ -315,7 +321,8 @@ def run_nikke_upload(
                 ensure_healthcheck_snapshot_current(snapshot)
                 if _read_training_values(sh, [member_sheet] + training_sheets) != values_by_ws:
                     raise RuntimeError("Training source changed before the admitted commit")
-            is_applied, notify_items = _apply_updates(changed)
+            is_applied, notify_items = _apply_updates(changed, **(
+                {"observe_commit":moon_commit_observer} if moon_commit_observer is not None else {}))
         if not is_applied:
             raise ValueError("批次上傳失敗")
         ok_count = total_count

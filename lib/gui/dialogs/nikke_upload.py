@@ -502,7 +502,7 @@ def _equip_val(tier, lv):
 
 
 def _apply_updates(
-    updates_by_ws: Dict[Any, List[Tuple[int, int, List[Any]]]]
+    updates_by_ws: Dict[Any, List[Tuple[int, int, List[Any]]]], *, observe_commit=None
 ) -> Tuple[bool, List[Dict[str, Any]]]:
     """Commit all training and change cells together; never hide a failed sheet."""
     from gspread.utils import rowcol_to_a1
@@ -587,8 +587,14 @@ def _apply_updates(
                 ranges.append(cell_range)
         if ranges:
             notify_items.append({"sheet_name": ws.title, "ranges": ranges})
+    body = {"requests": requests_body}
+    if observe_commit is not None:
+        from copy import deepcopy
+        from time import time_ns
+        original_body = deepcopy(body)
+        submitted_ms = time_ns()//1_000_000
     try:
-        spreadsheet.batch_update({"requests": requests_body})
+        provider_reply = spreadsheet.batch_update(body)
     except Exception as exc:
         if not _is_uncertain_write_error(exc):
             raise
@@ -598,6 +604,18 @@ def _apply_updates(
                 actual = _source_row(ws, row, verified)
                 if any(not _is_same_value(actual[column - 1] if column <= len(actual) else "", value) for column, value in cells.items()):
                     raise ValueError("寫入結果未確認，請重新讀取試算表後再操作") from exc
+    else:
+        if (observe_commit is not None and isinstance(provider_reply,dict)
+                and provider_reply.get("spreadsheetId")==spreadsheet.id
+                and isinstance(provider_reply.get("replies"),list)
+                and len(provider_reply["replies"])==len(requests_body)):
+            # The host has a private, idempotent sink associated with the
+            # already captured cohort. A sink error cannot rerun or fail an
+            # acknowledged legacy write. No success receipt after uncertainty.
+            try:
+                observe_commit(spreadsheet.id,original_body,submitted_ms,time_ns()//1_000_000)
+            except Exception:
+                log_msg("private training commit evidence not retained")
     return True, notify_items
 
 
