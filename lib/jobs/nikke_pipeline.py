@@ -21,6 +21,7 @@ from .nikke_batch_download import run_nikke_batch_download
 from .nikke_parallel_read import PROFILE_ENV, ReadCooldown, parse_profile, prepare_parallel_reads
 from .nikke_receipt import REPORT_STATES
 from .moon_shadow_capture import MoonShadowTarget, enqueue_moon_shadow
+from .moon_commit_target import MoonCommitTarget, first_commit_observer
 from .training_writer_fence import TrainingWriterCoordinator
 from .nikke_timing import nikke_phase
 from .nikke_upload import resolve_character_sheet_target, run_nikke_upload
@@ -192,6 +193,7 @@ def run_nikke_pipeline(
     require_training_report_receipt: bool = False,
     training_writer_coordinator: TrainingWriterCoordinator | None = None,
     moon_shadow_target: MoonShadowTarget | None = None,
+    moon_commit_target: MoonCommitTarget | None = None,
 ) -> JobResult:
     with reuse_gspread_client_for_operation(), nikke_phase("complete_job"), ExitStack() as upload_scope:
         # Stage speculative data separately from legacy serial files and remove it
@@ -222,12 +224,14 @@ def run_nikke_pipeline(
                 return _run_nikke_pipeline(
                     scope, account, target_member_id, Path(tmp), profile, upload_scope=upload_scope,
                     **({"moon_shadow_target": moon_shadow_target} if moon_shadow_target is not None else {}),
+                    **({"moon_commit_target": moon_commit_target} if moon_commit_target is not None else {}),
                     **({"training_writer_coordinator": training_writer_coordinator}
                        if training_writer_coordinator is not None else {}),
                 )
         return _run_nikke_pipeline(
             scope, account, target_member_id,
             **({"moon_shadow_target": moon_shadow_target} if moon_shadow_target is not None else {}),
+            **({"moon_commit_target": moon_commit_target} if moon_commit_target is not None else {}),
             **({"training_writer_coordinator": training_writer_coordinator}
                if training_writer_coordinator is not None else {}),
         )
@@ -245,6 +249,7 @@ def _run_nikke_pipeline(
     require_training_report_receipt: bool = False,
     training_writer_coordinator: TrainingWriterCoordinator | None = None,
     moon_shadow_target: MoonShadowTarget | None = None,
+    moon_commit_target: MoonCommitTarget | None = None,
 ) -> JobResult:
     scope_text = str(scope or "single").strip().lower() or "single"
     if scope_text not in {"single", "all"}:
@@ -284,13 +289,17 @@ def _run_nikke_pipeline(
         return JobResult(ok=False, message=f"讀取共用健檢名單失敗: {exc}")
 
     shadow = moon_shadow_target if not target_member_id and not member_route else None
+    receipt_target = moon_commit_target if not target_member_id and not member_route else None
+    if receipt_target and shadow and receipt_target.union_id != shadow.union_id:
+        return JobResult(ok=False, message="Private Moon capture routes disagree")
+    capture_union = shadow.union_id if shadow else (receipt_target.union_id if receipt_target else None)
     prefetched = None
     if staging is not None:
         try:
             with nikke_phase("speculative_download"):
                 prefetched = prepare_parallel_reads(
                     accounts, snapshot, staging, profile,
-                    **({"moon_shadow_union": shadow.union_id} if shadow is not None else {}),
+                    **({"moon_shadow_union": capture_union} if capture_union is not None else {}),
                 )
         except ReadCooldown as exc:
             return JobResult(ok=False, message=str(exc), outputs={"_summary_only": True})
@@ -308,8 +317,8 @@ def _run_nikke_pipeline(
         }
         if str(target_member_id or "").strip():
             download_kwargs["target_member_id"] = str(target_member_id).strip()
-        if shadow is not None:
-            download_kwargs["moon_shadow_union"] = shadow.union_id
+        if capture_union is not None:
+            download_kwargs["moon_shadow_union"] = capture_union
         if member_route:
             download_kwargs["expected_member_route"] = (member_route[0], member_route[2])
         staged_directory = None
@@ -318,7 +327,7 @@ def _run_nikke_pipeline(
                 download_result = run_nikke_batch_download(**download_kwargs)
         else:
             download_result, staged_directory = prefetched[slug]
-        shadow_rows = download_result.outputs.pop("_moon_shadow_rows", None) if shadow is not None else None
+        shadow_rows = download_result.outputs.pop("_moon_shadow_rows", None) if capture_union is not None else None
 
         if member_route:
             # A routed job must positively prove the sole requested member. A
@@ -407,12 +416,15 @@ def _run_nikke_pipeline(
                 "failed_members": download_result.outputs.get("failed_members", []),
             })
 
+        commit_observer = first_commit_observer(receipt_target,guild_id,target_sheet_id,download_result,shadow_rows)
         with nikke_phase("upload", account_index):
             upload_result = run_nikke_upload(
                 account=slug, files=files, sheet_id=target_sheet_id, healthcheck_snapshot=snapshot,
                 expected_members=download_result.outputs.get("expected_members"),
                 **({"expected_union_id": member_route[0]} if member_route else
-                   {"expected_union_id": shadow.union_id} if one_shot else {}),
+                   {"expected_union_id": shadow.union_id} if one_shot else
+                   {"expected_union_id": guild_id} if commit_observer else {}),
+                **({"moon_commit_observer": commit_observer} if commit_observer else {}),
                 **({"require_training_report_receipt": True} if require_training_report_receipt else {}),
                 **({"training_writer_coordinator": training_writer_coordinator}
                    if training_writer_coordinator is not None else {}),
