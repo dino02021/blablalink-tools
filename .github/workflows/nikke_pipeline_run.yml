@@ -52,4 +52,4 @@ jobs:
           trap 'rm -f -- "$config/sessions.json"' EXIT
           printf '%s' "$BLABLALINK_SESSIONS_JSON" > "$config/sessions.json"
           unset BLABLALINK_SESSIONS_JSON
-          python .github/runtime/moon_roster_read_only.py
+          PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" python .github/runtime/moon_roster_read_only.py
