@@ -1,233 +1,55 @@
-name: nikke_pipeline
+name: Moon roster source read-only (private dev)
 
 on:
   workflow_dispatch:
     inputs:
-      scheduler_source:
-        description: "Optional scheduler source"
-        required: false
-        type: string
-      scheduler_job_name:
-        description: "Optional scheduler job name"
-        required: false
-        type: string
-      scheduler_fire_time:
-        description: "Optional scheduler fire time"
-        required: false
-        type: string
-      scope:
-        description: "Account scope"
+      moon_read_only:
+        description: "月下櫻唯讀，只記人數"
         required: true
-        type: choice
-        default: all
-        options:
-          - single
-          - all
-      moon_d1_once:
-        description: "Manually verify one complete Moon cohort without switching reads"
-        required: false
-        default: false
         type: boolean
-      account:
-        description: "Override account slug"
-        required: false
-        type: string
-      verify_parallel_read:
-        description: "Verify serial and parallel reading only; never upload or notify"
-        required: false
         default: false
-        type: boolean
-      member_id:
-        description: "Optional BlaBla member ID; limits the upload to one member"
-        required: false
-        type: string
 
-      member_sheet_id:
-        description: "Exact authoritative training spreadsheet for the targeted member"
-        required: false
-        type: string
-      require_member_report_receipt:
-        description: "Require an exact single-member training and report-stage receipt"
-        required: false
-        default: false
-        type: boolean
+permissions:
+  contents: read
+
+concurrency:
+  group: moon-read-only-source-probe
+  cancel-in-progress: false
 
 jobs:
-  nikke_batch_pipeline:
+  readonly:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'dino02021/blablalink-tools' && github.ref == 'refs/heads/dev/moon-read-only-probe-20261219' && inputs.moon_read_only == true }}
     runs-on: ubuntu-latest
-    concurrency:
-      group: ${{ inputs.moon_d1_once && 'moon-d1-once' || github.run_id }}
-      cancel-in-progress: false
-    env:
-      BLABLALINK_CLOUD_DATA_REPO: dino02021/BlaBlaLinkTool-data
-      BLABLALINK_CLOUD_DATA_BRANCH: main
-      BLABLALINK_CLOUD_DATA_TOKEN: ${{ secrets.BLABLALINK_CLOUD_DATA_TOKEN }}
+    timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
-      - name: Generate training-only runtime pins
-        shell: bash
-        run: python3 .github/runtime/nikke_training_requirements.py
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
-        id: python
         with:
           python-version: "3.11"
-      - name: Identify runner image
-        id: runtime_image
-        shell: bash
-        run: echo "os=${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
-      - name: Restore ready-to-run training dependencies
-        uses: actions/cache@v4
-        id: runtime
-        with:
-          path: |
-            ${{ runner.temp }}/blablalink-training-runtime/python
-            ${{ runner.temp }}/blablalink-training-runtime/chromium
-          key: blablalink-training-runtime-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.runtime_image.outputs.os }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('.github/runtime/nikke_actions_requirements.txt', '.github/runtime/nikke_training_runtime.sh') }}
-      - name: Prepare training runtime
-        shell: bash
-        env:
-          RUNTIME_CACHE_HIT: ${{ steps.runtime.outputs.cache-hit }}
-        run: bash .github/runtime/nikke_training_runtime.sh
-      - name: Prepare runtime directories
-        shell: bash
+      - name: Exercise read-only contracts before login
+        run: python -m unittest discover -s tests -p test_moon_read_only_probe.py
+      - name: Prepare the existing runner dependencies
         run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          mkdir -p "$SETTINGS_DIR"
-      - name: Restore session file
+          python .github/runtime/nikke_training_requirements.py
+          bash .github/runtime/nikke_training_runtime.sh
+      - name: Verify the existing Moon source login (no writeback)
         shell: bash
         env:
           BLABLALINK_SESSIONS_JSON: ${{ secrets.BLABLALINK_SESSIONS_JSON }}
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          printf '%s' "$BLABLALINK_SESSIONS_JSON" > "$SETTINGS_DIR/sessions.json"
-      - name: Restore union account map
-        if: ${{ inputs.scope == 'all' }}
-        shell: bash
-        env:
           BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
         run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          SETTINGS_DIR="$SETTINGS_DIR" python - <<'PY'
-          import base64
-          import json
-          import os
-          from pathlib import Path
-
-          raw = os.environ.get("BLABLALINK_UNION_ACCOUNT_MAP_JSON", "").strip()
-          if not raw:
-              raise SystemExit("Missing BLABLALINK_UNION_ACCOUNT_MAP_JSON")
-
-          try:
-              data = json.loads(raw)
-          except Exception:
-              data = json.loads(base64.b64decode(raw.encode("utf-8"), validate=True).decode("utf-8"))
-
-          path = Path(os.environ["SETTINGS_DIR"]) / "union_account_map.json"
-          path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-          PY
-      - name: Restore nikke sheet mapping
-        shell: bash
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          cp ".github/runtime/nikke_google_sheets_id.json" "$SETTINGS_DIR/google_sheets_id.json"
-      - name: Restore Google credentials file
-        shell: bash
-        env:
-          BLABLALINK_GOOGLE_CREDENTIALS_JSON: ${{ secrets.BLABLALINK_GOOGLE_CREDENTIALS_JSON }}
-        run: |
-          SETTINGS_DIR="$HOME/Documents/BlablalinkToolSettings"
-          printf '%s' "$BLABLALINK_GOOGLE_CREDENTIALS_JSON" > "$SETTINGS_DIR/service_account.json"
-      - name: Run Nikke pipeline
-        id: nikke
-        shell: bash
-        env:
-          BLABLALINK_DEFAULT_ACCOUNT: ${{ secrets.BLABLALINK_DEFAULT_ACCOUNT }}
-          BLABLALINK_UNION_ACCOUNT_MAP_JSON: ${{ secrets.BLABLALINK_UNION_ACCOUNT_MAP_JSON }}
-          BLABLALINK_NIKKE_PHASE_LOG: "1"
-          BLABLALINK_MOON_SHADOW_ENABLED: ${{ vars.BLABLALINK_MOON_SHADOW_ENABLED }}
-          BLABLALINK_MOON_D1_ONCE: ${{ inputs.moon_d1_once }}
-          BLABLALINK_MOON_D1_ONCE_ENABLED: ${{ vars.BLABLALINK_MOON_D1_ONCE_ENABLED }}
-          BLABLALINK_MOON_D1_ACCOUNT_ID: ${{ inputs.moon_d1_once && secrets.BLABLALINK_MOON_D1_ACCOUNT_ID || '' }}
-          BLABLALINK_MOON_D1_DATABASE_ID: ${{ inputs.moon_d1_once && secrets.BLABLALINK_MOON_D1_DATABASE_ID || '' }}
-          BLABLALINK_MOON_D1_API_TOKEN: ${{ inputs.moon_d1_once && secrets.BLABLALINK_MOON_D1_API_TOKEN || '' }}
-          SCHEDULER_SOURCE: ${{ inputs.scheduler_source }}
-          SCHEDULER_JOB_NAME: ${{ inputs.scheduler_job_name }}
-          SCHEDULER_FIRE_TIME: ${{ inputs.scheduler_fire_time }}
-          BLABLALINK_MOON_SHADOW_ORIGIN: ${{ secrets.BLABLALINK_MOON_SHADOW_ORIGIN }}
-          BLABLALINK_MOON_SHADOW_UNION_ID: ${{ secrets.BLABLALINK_MOON_SHADOW_UNION_ID }}
-          BLABLALINK_MOON_SHADOW_SHEET_ID: ${{ secrets.BLABLALINK_MOON_SHADOW_SHEET_ID }}
-          BLABLALINK_MOON_ACCESS_CLIENT_ID: ${{ secrets.BLABLALINK_MOON_ACCESS_CLIENT_ID }}
-          BLABLALINK_MOON_ACCESS_CLIENT_SECRET: ${{ secrets.BLABLALINK_MOON_ACCESS_CLIENT_SECRET }}
-          BLABLALINK_NIKKE_PARALLEL_PROFILE: ${{ secrets.BLABLALINK_NIKKE_PARALLEL_PROFILE }}
-          VERIFY_PARALLEL_READ: ${{ inputs.verify_parallel_read }}
-          ACCOUNT: ${{ inputs.account }}
-          SCOPE: ${{ inputs.scope }}
-          REQUIRE_MEMBER_REPORT_RECEIPT: ${{ inputs.require_member_report_receipt }}
-        run: |
-          # Read routing IDs inside the shell so the runner cannot print them
-          # in the step's environment header. Register GitHub masks before
-          # launching the job, including when it logs an error.
-          MEMBER_ROUTE="$(python3 - <<'PY'
-          import json
-          import os
-
-          import sys
-
-          sys.stdout.reconfigure(encoding="utf-8", newline="\n")
-          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event:
-              inputs = json.load(event).get("inputs") or {}
-          for key in ("member_id", "member_sheet_id"):
-              value = inputs.get(key) or ""
-              if not isinstance(value, str) or any(c in value for c in ("\r", "\n", "\0")):
-                  raise SystemExit("Invalid member route input")
-              print(value)
-          print("member-route-ready")
-          PY
-          )"
-          mapfile -t MEMBER_ROUTE_VALUES <<< "$MEMBER_ROUTE"
-          if [ "${#MEMBER_ROUTE_VALUES[@]}" != "3" ] || [ "${MEMBER_ROUTE_VALUES[2]}" != "member-route-ready" ]; then
-            echo "Incomplete member route input" >&2
+          set +x
+          set -euo pipefail
+          umask 077
+          config="$HOME/Documents/BlablalinkToolSettings"
+          mkdir -p -- "$config"
+          if [[ -e "$config/sessions.json" || -z "${BLABLALINK_SESSIONS_JSON:-}" || -z "${BLABLALINK_UNION_ACCOUNT_MAP_JSON:-}" ]]; then
+            echo 'Read-only source login is unavailable'
             exit 1
           fi
-          MEMBER_ID="${MEMBER_ROUTE_VALUES[0]}"
-          MEMBER_SHEET_ID="${MEMBER_ROUTE_VALUES[1]}"
-          unset MEMBER_ROUTE MEMBER_ROUTE_VALUES
-          for value in "$MEMBER_ID" "$MEMBER_SHEET_ID"; do
-            if [ -n "$value" ]; then
-              printf '::add-mask::%s\n' "${value//%/%25}"
-            fi
-          done
-          unset value
-          if [ "$REQUIRE_MEMBER_REPORT_RECEIPT" = "true" ] && { [ "$SCOPE" != "all" ] || [ -n "$ACCOUNT" ] || [ -z "$MEMBER_ID" ] || [ -z "$MEMBER_SHEET_ID" ] || [ "$VERIFY_PARALLEL_READ" = "true" ]; }; then
-            echo "A verified member route is required for the member report receipt" >&2
-            exit 1
-          fi
-          if [ "$BLABLALINK_MOON_D1_ONCE" = "true" ] && { [ "$VERIFY_PARALLEL_READ" = "true" ] || [ "$SCOPE" != "single" ]; }; then
-            echo "Moon one-shot requires single scope and no read-verify mode" >&2
-            exit 1
-          fi
-          if [ "$VERIFY_PARALLEL_READ" = "true" ]; then
-            if [ "$SCOPE" != "all" ] || [ -n "$ACCOUNT" ] || [ -n "$MEMBER_ID" ] || [ -n "$MEMBER_SHEET_ID" ]; then
-              echo "Read-only parity verification requires all accounts and no overrides" >&2
-              exit 1
-            fi
-            python -m lib.jobs.nikke_parallel_read --verify
-            exit $?
-          fi
-          if [ -z "$SCOPE" ]; then SCOPE="all"; fi
-          if [ "$SCOPE" = "single" ] && [ -z "$ACCOUNT" ] && [ "$BLABLALINK_MOON_D1_ONCE" != "true" ]; then ACCOUNT="$BLABLALINK_DEFAULT_ACCOUNT"; fi
-          if [ "$SCOPE" = "single" ] && [ -z "$ACCOUNT" ] && [ "$BLABLALINK_MOON_D1_ONCE" != "true" ]; then
-            echo "Missing account" >&2
-            exit 1
-          fi
-          MEMBER_ARGS=()
-          if [ -n "$MEMBER_ID" ]; then MEMBER_ARGS+=(--member-id "$MEMBER_ID"); fi
-          if [ -n "$MEMBER_SHEET_ID" ]; then MEMBER_ARGS+=(--member-sheet-id "$MEMBER_SHEET_ID"); fi
-          if [ "$REQUIRE_MEMBER_REPORT_RECEIPT" = "true" ]; then MEMBER_ARGS+=(--require-member-report-receipt); fi
-          python -m lib.cli.run_job nikke-pipeline --scope "$SCOPE" --account "$ACCOUNT" "${MEMBER_ARGS[@]}"
-      - name: Member training verified - report already rebuilt
-        if: inputs.require_member_report_receipt && steps.nikke.outputs.member_report_state == 'already_updated'
-        run: echo "Member training and report verified"
-      - name: Member training verified - report rebuild needed
-        if: inputs.require_member_report_receipt && steps.nikke.outputs.member_report_state == 'rebuild_needed'
-        run: echo "Member training verified; report should be rebuilt once"
+          trap 'rm -f -- "$config/sessions.json"' EXIT
+          printf '%s' "$BLABLALINK_SESSIONS_JSON" > "$config/sessions.json"
+          unset BLABLALINK_SESSIONS_JSON
+          python .github/runtime/moon_roster_read_only.py
